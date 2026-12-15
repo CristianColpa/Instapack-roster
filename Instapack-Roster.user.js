@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      2.5
-// @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
+// @version      2.8
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
+// @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
 // @match        https://logistics.amazon.es/scheduling*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -68,10 +68,17 @@ function lev(a, b) {
 }
 function tokIgual(a, b) {
   if (a === b) return true;
-  if (Math.min(a.length, b.length) < 5) return false;
-  if (lev(a, b) <= 1) return true;
-  if (a.length === b.length && lev(a, b) <= 2) return a.split('').sort().join('') === b.split('').sort().join('');
-  return false;
+  var la = a.length, lb = b.length;
+  if (la < 5 || lb < 5) return false;
+  var d = la - lb;
+  if (d > 1 || d < -1) return false;                     // con distancia <=1 (o 2 con mismas letras) no puede diferir más de 1 de largo
+  if (d === 0) {
+    var dif = 0;
+    for (var i = 0; i < la; i++) if (a.charCodeAt(i) !== b.charCodeAt(i) && ++dif > 1) break;
+    if (dif <= 1) return true;                           // una letra distinta
+    return a.split('').sort().join('') === b.split('').sort().join('') && lev(a, b) <= 2;   // mismas letras en otro orden (Heidy/Heydi)
+  }
+  return lev(a, b) <= 1;                                 // una letra de más o de menos
 }
 // 0 = no coincide. Exige que TODAS las palabras del nombre más corto estén en el más largo.
 function score(a, b) {
@@ -145,7 +152,13 @@ function parseOpcion(o, prefRe) {
   return { value: o.value, nombre: nombre, toks: tokens(nombre), dmz4: (prefRe || /\(DMZ4\)/i).test(t), text: t };
 }
 
+var _cacheEmp = { ops: null, m: {} };
 function emparejar(nombre, opciones) {
+  if (_cacheEmp.ops !== opciones) _cacheEmp = { ops: opciones, m: {} };
+  var k = norm(nombre);
+  return _cacheEmp.m[k] || (_cacheEmp.m[k] = emparejar_(nombre, opciones));
+}
+function emparejar_(nombre, opciones) {
   var t = tokens(nombre), cands = [];
   opciones.forEach(function (o) { var s = score(t, o.toks); if (s > 0) cands.push({ o: o, s: s + (o.dmz4 ? 0.5 : 0) }); });
   if (!cands.length) return { tipo: 'no' };
@@ -367,6 +380,18 @@ if (typeof module !== 'undefined') {
     return txt;
   }
 
+  // Texto de una fila sin el contenido del <select> (cada desplegable lleva ~1500 opciones y leerlas con textContent bloquea la página).
+  function textoSinSelect(el) {
+    var t = '', w = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (n.nodeType === 1) return (n.tagName === 'SELECT' || (n.className && /chosen-drop/.test(n.className))) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    while (w.nextNode()) t += w.currentNode.nodeValue + ' ';
+    return t;
+  }
+
   function leerPagina(pref) {
     var sels = Array.prototype.slice.call(document.querySelectorAll('select.selectAssociate'));
     var slots = [], opciones = null, ya = {};
@@ -377,7 +402,7 @@ if (typeof module !== 'undefined') {
         if (h) { titulo = h.textContent; break; }
       }
       var fila = s.closest('.associate') || s.parentElement.parentElement.parentElement;
-      var hora = ((fila.textContent.match(/\d{1,2}:\d{2}\s*[ap]m/i) || [''])[0]).toLowerCase().replace(/\s+/, ' ');
+      var hora = (textoSinSelect(fila).match(/\d{1,2}:\d{2}\s*[ap]m/i) || [''])[0].toLowerCase().replace(/\s+/, ' ');
       var serv = /low emission/i.test(titulo) ? 'LE' : /swa|commingled/i.test(titulo) ? 'SWA' : 'STD';
       if (s.value) ya[s.value] = 1;
       var mn = minDe12(hora);
@@ -517,11 +542,15 @@ if (typeof module !== 'undefined') {
     caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Leyendo el cuadrante…</p>');
     try {
       var csv = await bajarCuadrante(est, pestana);
+      caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Leyendo la página de Amazon…</p>');
+      await esperar(50);
       var personas = leerCuadrante(parseCSV(csv));
       var pag = leerPagina(est.pref);
       if (!pag.slots.length) throw new Error('No veo desplegables de asociados. Espera a que cargue la página y pulsa otra vez.');
       if (pag.slots.some(function (s) { return s.blk === '?'; })) throw new Error('Hay rutas sin hora de inicio legible. Avisa a Cristian.');
       if (!personas.length) throw new Error('No he encontrado conductores (filas FU1, FU2…) en la pestaña ' + pestana + ' del cuadrante.');
+      caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Cruzando nombres con Amazon… (unos segundos)</p>');
+      await esperar(50);
       var plan = planificarHoras(personas, pag.slots, pag.opciones);
       pintarHoras(est, pestana, personas, pag, plan);
     } catch (e) {
@@ -668,7 +697,17 @@ if (typeof module !== 'undefined') {
       var grupos = await guardarPorSecciones(items, pag.sels, function (i, n) {
         caja('<h3>Guardando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p>');
       });
-      mostrarInforme(construirInforme(est, fechaTxt, plan, personas, pag, grupos));
+      var errores = []; grupos.forEach(function (g) { if (g.error && errores.indexOf(g.error) < 0) errores.push(g.error); });
+      try {
+        GM_setValue('pendiente', JSON.stringify({
+          t: Date.now(), url: location.search, est: est.codigo, fecha: fechaTxt, errores: errores,
+          plan: plan.asig.map(function (a) { return { idx: a.idx, nombre: a.nombre, hora: pag.slots[a.idx].hora, blk: pag.slots[a.idx].blk, serv: pag.slots[a.idx].serv }; }),
+          sinMatch: plan.sinMatch, sinSlot: plan.sinSlot, dup: plan.dup || []
+        }));
+        caja('<h3>Comprobando lo guardado…</h3><p>Recargo la página para leer lo que Amazon ha guardado de verdad.</p>');
+        await esperar(1500);
+        location.reload();
+      } catch (e) { mostrarInforme(construirInforme(est, fechaTxt, plan, personas, pag, grupos)); }
     };
   }
 
@@ -687,12 +726,25 @@ if (typeof module !== 'undefined') {
     var m = h && (h.parentElement.textContent || '').replace(/\s+/g, ' ').match(/(\d+) Confirmado\s+(\d+) Asignada/);
     return m ? { conf: +m[1], asig: +m[2] } : null;
   }
+  // Espera a que Amazon termine de guardar: vale cuando el contador llega al objetivo, o cuando cambia y se queda quieto 2,5 s
+  // (si Amazon rechaza a alguien, el contador nunca llega al objetivo y no hay que esperar 25 s por cada intento).
+  function mensajeErrorAmazon() {
+    var t = '';
+    Array.prototype.forEach.call(document.querySelectorAll('.rosterErrorContainer'), function (e) {
+      if (e.offsetParent === null) return;
+      var x = (e.textContent || '').replace(/\s+/g, ' ').replace(/Mensaje de error:?/i, '').trim();
+      if (x) t += (t ? ' | ' : '') + x;
+    });
+    return t.slice(0, 400);
+  }
   async function esperarContador(sel, ok, ms) {
-    var t0 = Date.now();
+    var t0 = Date.now(), c0 = contadorSeccion(sel), ult = c0 ? c0.asig : -1, tCambio = Date.now(), cambio = false;
     while (Date.now() - t0 < ms) {
       var c = contadorSeccion(sel);
       if (c && ok(c.asig)) return true;
-      await esperar(500);
+      if (c && c.asig !== ult) { ult = c.asig; tCambio = Date.now(); cambio = true; }
+      if (cambio && Date.now() - tCambio > 2500) return true;
+      await esperar(400);
     }
     return false;
   }
@@ -714,7 +766,7 @@ if (typeof module !== 'undefined') {
       progreso(i + 1, grupos.length);
       var vaciando = g.items.every(function (it) { return !it.value; });
       var delSeccion = todosSels.filter(function (x) { return botonGuardar(x) === g.b; });
-      for (var intento = 1; intento <= 3 && !g.ok; intento++) {
+      for (var intento = 1; intento <= 2 && !g.ok; intento++) {
         g.intentos = intento;
         g.items.forEach(function (it) {                       // (re)aplica por si Amazon borró algo entre medias
           if ((it.sel.value || '') !== it.value) { it.sel.value = it.value; it.sel.dispatchEvent(new Event('change', { bubbles: true })); }
@@ -723,7 +775,8 @@ if (typeof module !== 'undefined') {
         var objetivo = delSeccion.filter(function (x) { return x.value; }).length;
         g.b.click();
         if (!contadorSeccion(g.items[0].sel)) { await esperar(4000); g.verificado = false; g.ok = true; break; }
-        g.ok = await esperarContador(g.items[0].sel, function (a) { return vaciando ? a <= objetivo : a >= objetivo; }, 25000);
+        g.ok = await esperarContador(g.items[0].sel, function (a) { return vaciando ? a <= objetivo : a >= objetivo; }, 12000);
+        g.error = mensajeErrorAmazon() || g.error || '';
       }
       await esperar(500);
     }
@@ -816,6 +869,36 @@ if (typeof module !== 'undefined') {
       try { navigator.clipboard.writeText(inf.texto); this.textContent = 'Copiado'; } catch (e) { this.textContent = 'No se pudo copiar'; }
     };
   }
+
+  // Tras recargar: informe con lo que Amazon ha guardado de verdad (el contador y los desplegables recién leídos).
+  (async function verificarPendiente() {
+    var raw = GM_getValue('pendiente', ''); if (!raw) return;
+    var P; try { P = JSON.parse(raw); } catch (e) { GM_setValue('pendiente', ''); return; }
+    if (Date.now() - P.t > 15 * 60 * 1000 || P.url !== location.search) { if (Date.now() - P.t > 15 * 60 * 1000) GM_setValue('pendiente', ''); return; }
+    GM_setValue('pendiente', '');
+    var t0 = Date.now(), sels = [];
+    while (Date.now() - t0 < 30000) { sels = document.querySelectorAll('select.selectAssociate'); if (sels.length) break; await esperar(500); }
+    await esperar(1500);
+    sels = Array.prototype.slice.call(document.querySelectorAll('select.selectAssociate'));
+    var ok = 0, falta = [];
+    P.plan.forEach(function (a) { var sl = sels[a.idx]; if (sl && sl.value) ok++; else falta.push(a); });
+    var porHora = {}; falta.forEach(function (a) { var k = a.hora; porHora[k] = (porHora[k] || 0) + 1; });
+    var tot = sels.length, llenas = sels.filter(function (x) { return x.value; }).length;
+    var h = '<h3>Roster ' + esc(P.fecha) + ' · ' + esc(P.est) + ' · resultado real (leído tras recargar)</h3>';
+    h += '<p><b>Rutas con persona guardada: ' + llenas + ' de ' + tot + '</b> · de las ' + P.plan.length + ' que el script intentó, Amazon guardó ' + ok + ' y <span class="ip-mal">NO guardó ' + falta.length + '</span>.</p>';
+    h += '<p>' + contadores().map(esc).join('<br>') + '</p>';
+    if (P.errores.length) h += '<p class="ip-mal"><b>Mensaje de Amazon:</b> ' + esc(P.errores.join(' || ')) + '</p>';
+    if (falta.length) h += '<p class="ip-mal"><b>No guardados (' + falta.length + '):</b> ' + esc(falta.map(function (a) { return a.nombre + ' (' + a.hora + ')'; }).join(', ')) + '</p>';
+    if (P.sinMatch.length) h += '<p class="ip-mal"><b>No encontrados en Amazon:</b> ' + esc(P.sinMatch.join(', ')) + '</p>';
+    if (P.sinSlot.length) h += '<p class="ip-aviso"><b>Sobran sin ruta:</b> ' + esc(P.sinSlot.join(', ')) + '</p>';
+    var csv = '\ufeffEstado;Nombre;Hora;Servicio/bloque\n' + falta.map(function (a) { return ['NO GUARDADO', a.nombre, a.hora, a.blk || a.serv].map(csvCelda).join(';'); }).concat(
+      P.sinMatch.map(function (n) { return ['NO ENCONTRADO', n, '', ''].map(csvCelda).join(';'); }),
+      P.sinSlot.map(function (n) { return ['SOBRA SIN RUTA', n, '', ''].map(csvCelda).join(';'); })).join('\n');
+    var texto = h.replace(/<br>/g, '\n').replace(/<[^>]+>/g, ' ');
+    var inf = { html: h, csv: csv, texto: texto, archivo: 'resumen_real_' + P.est + '_' + P.fecha.replace(/\W+/g, '-') + '.csv' };
+    try { GM_setValue('ultimoResumen', JSON.stringify(inf)); } catch (e) { }
+    mostrarInforme(inf);
+  })();
 
   GM_registerMenuCommand('Ver el último resumen de rosterizado', function () {
     var g = GM_getValue('ultimoResumen', '');
