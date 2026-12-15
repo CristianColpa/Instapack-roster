@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      2.8
+// @version      2.9
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -51,7 +51,9 @@ function norm(s) {
     .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function tokens(s) {
-  return norm(s).split(' ').filter(function (t) { return t && ['de', 'del', 'la', 'las', 'los', 'y'].indexOf(t) < 0; });
+  var t = norm(s).split(' ').filter(function (x) { return x && ['de', 'del', 'la', 'las', 'los', 'y'].indexOf(x) < 0; });
+  // Amazon recorta apellidos largos ("AMELIA ROMERO ROM"): una palabra que es el inicio de otra del mismo nombre sobra
+  return t.filter(function (x, i) { return !(x.length >= 3 && t.some(function (y, j) { return j !== i && y.length > x.length && y.indexOf(x) === 0; })); });
 }
 function lev(a, b) {
   var m = a.length, n = b.length, p = [], i, j;
@@ -69,6 +71,8 @@ function lev(a, b) {
 function tokIgual(a, b) {
   if (a === b) return true;
   var la = a.length, lb = b.length;
+  // Amazon corta apellidos ("CALL" por "CALLEIRO"): vale si una es el inicio de la otra (mín. 4 letras)
+  if (la >= 4 && lb >= 4 && (la < lb ? b.indexOf(a) === 0 : a.indexOf(b) === 0)) return true;
   if (la < 5 || lb < 5) return false;
   var d = la - lb;
   if (d > 1 || d < -1) return false;                     // con distancia <=1 (o 2 con mismas letras) no puede diferir más de 1 de largo
