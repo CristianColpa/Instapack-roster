@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      2.9
+// @version      3.7
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -259,8 +259,9 @@ function elegirPersona(pool, min) {
  * personas: leerCuadrante()   slots: [{idx, hora, min, blk, ocupado, valor}]   opciones: parseOpcion[]
  * Cada bloque (mañana/tarde/noche) se reparte por separado: una misma persona puede estar en tarde y en noche.
  */
-function planificarHoras(personas, slots, opciones) {
-  var res = { asig: [], sinMatch: [], ambiguos: [], sinSlot: [], ya: [], dup: [] };
+function planificarHoras(personas, slots, opciones, excluir) {
+  excluir = excluir || {};
+  var res = { asig: [], sinMatch: [], ambiguos: [], sinSlot: [], ya: [], yaV: [], dup: [], rechazados: [] };
   ['M', 'T', 'N'].forEach(function (blk) {
     var sl = slots.filter(function (s) { return s.blk === blk; });
     var ocupados = {};
@@ -270,15 +271,19 @@ function planificarHoras(personas, slots, opciones) {
     personas.filter(function (p) { return p.blk === blk; }).forEach(function (p) {
       var m = emparejar(p.nombre, opciones);
       if (m.tipo === 'no') { res.sinMatch.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }
-      if (m.tipo === 'amb') { res.ambiguos.push({ nombre: p.nombre, posibles: m.posibles }); return; }
+      if (m.tipo === 'amb') { res.ambiguos.push({ nombre: p.nombre, blk: blk, posibles: m.posibles }); return; }
       var v = m.o.value;
-      if (ocupados[v]) { res.ya.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }
+      if (ocupados[v]) { res.ya.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); res.yaV.push({ nombre: p.nombre, blk: blk, value: v }); return; }
       if (vistos[v]) { res.dup.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }
       vistos[v] = 1;
-      pool.push({ p: p, o: m.o, min: p.min == null ? 99999 : p.min, usado: false });
+      if (excluir[blk + '|' + v]) { res.rechazados.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }   // Amazon ya lo rechazó en esta franja (horas)
+      pool.push({ p: p, o: m.o, orden: pool.length, min: p.min == null ? 99999 : p.min, usado: false });
     });
-    libres.forEach(function (s) {
-      var c = elegirPersona(pool, s.min);
+    // En orden: las rutas de cada hora se llenan con la gente del cuadrante de arriba abajo (por hora de entrada).
+    // Si a una hora sobra gente, pasa a la siguiente hora; los que se quedan sin ruta son siempre los últimos.
+    var cola = pool.slice().sort(function (x, y) { return x.min - y.min || x.orden - y.orden; });
+    libres.forEach(function (s, k) {
+      var c = cola[k];
       if (!c) return;
       c.usado = true;
       res.asig.push({ idx: s.idx, blk: blk, hora: s.hora, min: s.min, nombre: c.p.nombre, value: c.o.value, amazon: c.o.nombre,
@@ -437,6 +442,13 @@ if (typeof module !== 'undefined') {
   btn2.id = 'ip-btn2'; btn2.textContent = '🗑 Vaciar roster del día';
   btn2.onclick = vaciar;
   document.body.appendChild(btn2);
+  if (estacion() && estacion().modo === 'horas') {
+    var btn4 = document.createElement('button');
+    btn4.id = 'ip-btn4'; btn4.textContent = '🧹 Limpiar anotaciones del cuadrante';
+    btn4.style.cssText = 'position:fixed;left:14px;bottom:100px;z-index:99999;background:#fff;color:#232f3e;border:2px solid #232f3e;border-radius:6px;padding:8px 12px;font:bold 12px Arial;cursor:pointer';
+    btn4.onclick = function () { limpiarCuadrante(true); };
+    document.body.appendChild(btn4);
+  }
 
   function esperar(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   // El botón GUARDAR (a.typeFive dentro de .rosterUpdateButtons) del servicio al que pertenece un desplegable.
@@ -524,11 +536,12 @@ if (typeof module !== 'undefined') {
   }
   GM_registerMenuCommand('Cambiar enlace del cuadrante semanal (VAD7)', function () { var e = ESTACIONES['2b6b4492-45a9-43f1-89f1-9e41e0562aab']; pedirEnlaceCuadrante(e); });
 
+  var libroCuadrante = '';
   async function bajarCuadrante(est, pestana) {
     var ultimo = null, ids = await candidatosCuadrante(est);
     for (var intento = 0; intento < 2; intento++) {
       for (var i = 0; i < ids.length; i++) {
-        try { return await bajarPestana(ids[i], pestana); } catch (e) { ultimo = e; if (/iniciar sesi/.test(e.message)) throw e; }
+        try { var csvOk = await bajarPestana(ids[i], pestana); libroCuadrante = ids[i]; return csvOk; } catch (e) { ultimo = e; if (/iniciar sesi/.test(e.message)) throw e; }
       }
       if (intento === 0) {                                    // ninguna semana tiene esa pestaña: pedir el enlace
         var nuevo = pedirEnlaceCuadrante(est);
@@ -537,6 +550,11 @@ if (typeof module !== 'undefined') {
       }
     }
     throw ultimo || new Error('No tengo el enlace del cuadrante de esta semana.');
+  }
+
+  // Personas que Amazon rechazó al guardar (p. ej. por superar las horas del día): no se vuelven a intentar en esa franja.
+  function leerRechazados() {
+    try { var r = JSON.parse(GM_getValue('rechazados', '') || 'null'); return r && r.url === location.search ? r.m : {}; } catch (e) { return {}; }
   }
 
   async function abrirHoras(est) {
@@ -555,7 +573,7 @@ if (typeof module !== 'undefined') {
       if (!personas.length) throw new Error('No he encontrado conductores (filas FU1, FU2…) en la pestaña ' + pestana + ' del cuadrante.');
       caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Cruzando nombres con Amazon… (unos segundos)</p>');
       await esperar(50);
-      var plan = planificarHoras(personas, pag.slots, pag.opciones);
+      var plan = planificarHoras(personas, pag.slots, pag.opciones, leerRechazados());
       pintarHoras(est, pestana, personas, pag, plan);
     } catch (e) {
       caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p class="ip-mal">' + esc(e.message) + '</p><button class="ip-sec" id="ip-c">Cerrar</button> <button class="ip-sec" id="ip-l">Cambiar enlace del cuadrante</button>');
@@ -584,6 +602,7 @@ if (typeof module !== 'undefined') {
     var movidos = plan.asig.filter(function (a) { return a.movido; });
     if (plan.sinMatch.length) h += '<p class="ip-mal"><b>No encuentro en Amazon (' + plan.sinMatch.length + '):</b> ' + esc(plan.sinMatch.join(', ')) + '</p>';
     if (plan.ambiguos.length) h += '<p class="ip-mal"><b>Nombre ambiguo (' + plan.ambiguos.length + '):</b> ' + esc(plan.ambiguos.map(function (a) { return a.nombre + ' → ' + a.posibles.join(' / '); }).join('; ')) + '</p>';
+    if (plan.rechazados && plan.rechazados.length) h += '<p class="ip-aviso"><b>Excluidos porque Amazon los rechazó (horas) (' + plan.rechazados.length + '):</b> ' + esc(plan.rechazados.join(', ')) + '</p>';
     if (plan.dup.length) h += '<p class="ip-aviso"><b>Repetidos en el cuadrante (' + plan.dup.length + '):</b> ' + esc(plan.dup.join(', ')) + '</p>';
     if (plan.sinSlot.length) h += '<p class="ip-aviso"><b>Sobran, sin ruta (' + plan.sinSlot.length + '):</b> ' + esc(plan.sinSlot.join(', ')) + '</p>';
     if (movidos.length) {
@@ -607,6 +626,7 @@ if (typeof module !== 'undefined') {
   function hoyISO() { var d = new Date(); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
 
   function vaciar() {
+    GM_setValue('rechazados', '');
     var f = fechaPagina(), est = estacion();
     var sels = Array.prototype.slice.call(document.querySelectorAll('select.selectAssociate')).filter(function (x) { return x.value; });
     var fechaTxt = f ? f.dd + '/' + f.mm : '?';
@@ -646,6 +666,7 @@ if (typeof module !== 'undefined') {
       await guardarPorSecciones(items, todos, function (i, n) {
         caja('<h3>Vaciando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p>');
       });
+      if (est && est.modo === 'horas') { try { var fv = fechaPagina(); await bajarCuadrante(est, fv.dd + '/' + fv.mm); await enviarMarcas(libroCuadrante, fv.dd + '/' + fv.mm, [], 0, 0); } catch (e) { } }
       var cont = contadores();
       caja('<h3>Hecho</h3><p>Quitados ' + sels.length + ' conductores y guardado en cada sección.</p>' +
         '<p><b>Comprueba que quedó vacío:</b> los contadores deben mostrar 0 Asignada.</p>' +
@@ -704,12 +725,16 @@ if (typeof module !== 'undefined') {
       var errores = []; grupos.forEach(function (g) { if (g.error && errores.indexOf(g.error) < 0) errores.push(g.error); });
       try {
         GM_setValue('pendiente', JSON.stringify({
-          t: Date.now(), url: location.search, est: est.codigo, fecha: fechaTxt, errores: errores,
-          plan: plan.asig.map(function (a) { return { idx: a.idx, nombre: a.nombre, hora: pag.slots[a.idx].hora, blk: pag.slots[a.idx].blk, serv: pag.slots[a.idx].serv }; }),
+          t: Date.now(), url: location.search, est: est.codigo, fecha: fechaTxt, errores: errores, libro: libroCuadrante,
+          pestana: (function () { var f = fechaPagina(); return f ? f.dd + '/' + f.mm : ''; })(),
+          yaV: plan.yaV || [],
+          todos: (est.modo === 'horas' ? personas : []).map(function (p) { var m = emparejar(p.nombre, pag.opciones); return { nombre: p.nombre, blk: p.blk, value: m.tipo === 'ok' ? m.o.value : '' }; }),
+          amb: (plan.ambiguos || []).map(function (x) { return { nombre: x.nombre, blk: x.blk }; }),
+          plan: plan.asig.map(function (a) { return { idx: a.idx, value: a.value, nombre: a.nombre, hora: pag.slots[a.idx].hora, blk: pag.slots[a.idx].blk, serv: pag.slots[a.idx].serv }; }),
           sinMatch: plan.sinMatch, sinSlot: plan.sinSlot, dup: plan.dup || []
         }));
         caja('<h3>Comprobando lo guardado…</h3><p>Recargo la página para leer lo que Amazon ha guardado de verdad.</p>');
-        await esperar(1500);
+        await esperar(300);
         location.reload();
       } catch (e) { mostrarInforme(construirInforme(est, fechaTxt, plan, personas, pag, grupos)); }
     };
@@ -747,8 +772,8 @@ if (typeof module !== 'undefined') {
       var c = contadorSeccion(sel);
       if (c && ok(c.asig)) return true;
       if (c && c.asig !== ult) { ult = c.asig; tCambio = Date.now(); cambio = true; }
-      if (cambio && Date.now() - tCambio > 2500) return true;
-      await esperar(400);
+      if (cambio && Date.now() - tCambio > 1200) return true;
+      await esperar(250);
     }
     return false;
   }
@@ -775,14 +800,14 @@ if (typeof module !== 'undefined') {
         g.items.forEach(function (it) {                       // (re)aplica por si Amazon borró algo entre medias
           if ((it.sel.value || '') !== it.value) { it.sel.value = it.value; it.sel.dispatchEvent(new Event('change', { bubbles: true })); }
         });
-        await esperar(700);
+        await esperar(250);
         var objetivo = delSeccion.filter(function (x) { return x.value; }).length;
         g.b.click();
         if (!contadorSeccion(g.items[0].sel)) { await esperar(4000); g.verificado = false; g.ok = true; break; }
-        g.ok = await esperarContador(g.items[0].sel, function (a) { return vaciando ? a <= objetivo : a >= objetivo; }, 12000);
+        g.ok = await esperarContador(g.items[0].sel, function (a) { return vaciando ? a <= objetivo : a >= objetivo; }, 8000);
         g.error = mensajeErrorAmazon() || g.error || '';
       }
-      await esperar(500);
+      await esperar(150);
     }
     return grupos;
   }
@@ -874,28 +899,138 @@ if (typeof module !== 'undefined') {
     };
   }
 
+  /* ---------- marcar con X en el cuadrante a quien no ha quedado rosterizado ---------- */
+  function blkDeTexto(t) { var m = String(t).match(/(Mañana|Tarde|Noche)\)\s*$/); return m ? { 'Mañana': 'M', 'Tarde': 'T', 'Noche': 'N' }[m[1]] : null; }
+  function nombreDeTexto(t) { return String(t).replace(/\s*\([^)]*\)\s*$/, '').trim(); }
+  async function marcarEnCuadrante(P, falta) {
+    var items = [], visto = {};
+    function add(n, b, v) { if (!n || !b) return; var k = b + '|' + n; if (visto[k]) return; visto[k] = 1; items.push({ n: n, b: b, v: v || 'X' }); }
+    // Sección donde ha quedado cada uno ("Multi-Use 60%"), leída de la página recién cargada
+    var dondeEsta = {};
+    Array.prototype.forEach.call(document.querySelectorAll('select.selectAssociate'), function (x) {
+      if (!x.value) return;
+      var hh = (textoSinSelect(x.closest('.associate') || x.parentElement).match(/\d{1,2}:\d{2}\s*[ap]m/i) || [''])[0].toLowerCase().replace(/\s+/, ' ');
+      var mn = minDe12(hh), h = cabeceraDe(x), t = h ? h.textContent.replace(/\s+/g, ' ').trim() : '';
+      var pct = (t.match(/(\d+)\s*%/) || [])[1], nom = t.split(' - ')[0].trim();
+      if (mn != null && nom) dondeEsta[bloqueDeMin(mn) + '|' + x.value] = nom + (pct ? ' ' + pct + '%' : '');
+    });
+    var bien = 0;
+    // Todos los del cuadrante: la sección donde están en Amazon, o X si no están en ninguna ruta de su franja.
+    (P.todos && P.todos.length ? P.todos : P.plan.concat(P.yaV || [])).forEach(function (a) {
+      var d = a.value && dondeEsta[a.blk + '|' + a.value];
+      if (d) { add(a.nombre, a.blk, d); bien++; } else add(a.nombre, a.blk, 'X');
+    });
+    falta.forEach(function (a) { add(a.nombre, a.blk); });
+    (P.sinMatch || []).forEach(function (t) { add(nombreDeTexto(t), blkDeTexto(t)); });
+    (P.sinSlot || []).forEach(function (t) { add(nombreDeTexto(t), blkDeTexto(t)); });
+    (P.amb || []).forEach(function (x) { add(x.nombre, x.blk); });
+    var nX = items.filter(function (i) { return i.v === 'X'; }).length;
+    if (!P.libro || !P.pestana) return { estado: 'sin_datos', n: nX };
+    return enviarMarcas(P.libro, P.pestana, items, nX, bien);
+  }
+  async function enviarMarcas(libro, pestana, items, nX, bien) {
+    var url = '', token = '';
+    try {
+      var rows = parseCSV(await gmGet('https://docs.google.com/spreadsheets/d/' + HOJA_ENLACES + '/gviz/tq?tqx=out:csv&headers=0'));
+      rows.forEach(function (r) {
+        var k = String(r[0] || '').trim().toUpperCase();
+        if (k === 'MARCAR_URL') url = String(r[1] || '').trim();
+        if (k === 'MARCAR_TOKEN') token = String(r[1] || '').trim();
+      });
+    } catch (e) { return { estado: 'error', n: items.length, msg: e.message }; }
+    if (!url) return { estado: 'sin_configurar', n: items.length };
+    return new Promise(function (ok) {
+      GM_xmlhttpRequest({
+        method: 'POST', url: url, headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        data: JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items }),
+        onload: function (r) {
+          try { var j = JSON.parse(r.responseText); ok(j.ok ? { estado: 'ok', n: nX, bien: bien, noEnc: j.noEncontrados || [] } : { estado: 'error', n: items.length, msg: j.error }); }
+          catch (e) { ok({ estado: 'error', n: items.length, msg: 'Respuesta no válida del script de Google' }); }
+        },
+        onerror: function () { ok({ estado: 'error', n: items.length, msg: 'No se pudo conectar con el script de Google' }); }
+      });
+    });
+  }
+
+  // Borra del cuadrante (pestaña del día de la página) las secciones y X que escribió el script.
+  async function limpiarCuadrante(confirmar) {
+    var est = estacion(), f = fechaPagina();
+    if (!est || est.modo !== 'horas' || !f) { alert('Abre la página de VES3 (VAD7) del día que quieras limpiar.'); return; }
+    var pestana = f.dd + '/' + f.mm;
+    if (confirmar && !confirm('¿Borrar del cuadrante (pestaña ' + pestana + ') las secciones y X del rosterizado?')) return;
+    caja('<h3>Limpiando cuadrante ' + pestana + '…</h3>');
+    try { await bajarCuadrante(est, pestana); } catch (e) { caja('<h3>Limpiar cuadrante</h3><p class="ip-mal">' + esc(e.message) + '</p><button class="ip-sec" id="ip-c">Cerrar</button>'); document.getElementById('ip-c').onclick = cerrar; return; }
+    var r = await enviarMarcas(libroCuadrante, pestana, [], 0, 0);
+    var msg = r.estado === 'ok' ? '<p class="ip-ok">Hecho: el cuadrante ' + pestana + ' ya no tiene anotaciones del rosterizado.</p>'
+      : r.estado === 'sin_configurar' ? '<p class="ip-aviso">Falta la fila MARCAR_URL en la hoja de enlaces.</p>'
+      : '<p class="ip-mal">No he podido limpiar: ' + esc(r.msg || '') + '</p>';
+    caja('<h3>Limpiar cuadrante ' + pestana + '</h3>' + msg + '<button class="ip-sec" id="ip-c">Cerrar</button>');
+    document.getElementById('ip-c').onclick = cerrar;
+  }
+  GM_registerMenuCommand('Borrar anotaciones del cuadrante (día de esta página)', function () { limpiarCuadrante(true); });
+
   // Tras recargar: informe con lo que Amazon ha guardado de verdad (el contador y los desplegables recién leídos).
   (async function verificarPendiente() {
     var raw = GM_getValue('pendiente', ''); if (!raw) return;
     var P; try { P = JSON.parse(raw); } catch (e) { GM_setValue('pendiente', ''); return; }
-    if (Date.now() - P.t > 15 * 60 * 1000 || P.url !== location.search) { if (Date.now() - P.t > 15 * 60 * 1000) GM_setValue('pendiente', ''); return; }
+    if (Date.now() - P.t > 15 * 60 * 1000) { GM_setValue('pendiente', ''); return; }
+    if (P.url !== location.search) return;
+    // Amazon tarda en pintar los 335 desplegables (a veces más de 30 s tras recargar): espero hasta 2 minutos
+    var t0 = Date.now(), sels = [], filas = 0;
+    while (Date.now() - t0 < 120000) {
+      sels = document.querySelectorAll('select.selectAssociate'); filas = document.querySelectorAll('.associate').length;
+      if (sels.length && sels.length >= filas) break;
+      await esperar(1000);
+    }
+    if (!sels.length) {
+      caja('<h3>No he podido leer la página</h3><p>Amazon no ha terminado de cargar. Espera a que se vean los nombres y pulsa «Comprobar lo guardado» (botón de abajo a la izquierda).</p><button class="ip-sec" id="ip-c">Cerrar</button>');
+      document.getElementById('ip-c').onclick = cerrar;
+      var b3 = document.createElement('button'); b3.id = 'ip-btn3'; b3.textContent = '🔎 Comprobar lo guardado';
+      b3.style.cssText = 'position:fixed;left:14px;bottom:146px;z-index:99999;background:#fff;border:2px solid #232f3e;border-radius:6px;padding:8px 12px;font:bold 12px Arial;cursor:pointer';
+      b3.onclick = function () { location.reload(); };
+      document.body.appendChild(b3);
+      return;
+    }
+    // Los desplegables aparecen antes que sus valores: espero a que el número de rutas con persona deje de cambiar.
+    var llenasAntes = -1, quieto = 0;
+    while (Date.now() - t0 < 150000) {
+      var ll = Array.prototype.filter.call(document.querySelectorAll('select.selectAssociate'), function (x) { return x.value; }).length;
+      if (ll > 0 && ll === llenasAntes) { if (++quieto >= 4) break; } else quieto = 0;
+      llenasAntes = ll;
+      await esperar(1000);
+    }
     GM_setValue('pendiente', '');
-    var t0 = Date.now(), sels = [];
-    while (Date.now() - t0 < 30000) { sels = document.querySelectorAll('select.selectAssociate'); if (sels.length) break; await esperar(500); }
-    await esperar(1500);
     sels = Array.prototype.slice.call(document.querySelectorAll('select.selectAssociate'));
     var ok = 0, falta = [];
-    P.plan.forEach(function (a) { var sl = sels[a.idx]; if (sl && sl.value) ok++; else falta.push(a); });
+    // Amazon reordena las filas al recargar: se comprueba por persona y hora, no por posición.
+    var hay = {};
+    sels.forEach(function (x) {
+      if (!x.value) return;
+      var f = x.closest('.associate') || x.parentElement;
+      var hh = (textoSinSelect(f).match(/\d{1,2}:\d{2}\s*[ap]m/i) || [''])[0].toLowerCase().replace(/\s+/, ' ');
+      hay[hh + '|' + x.value] = 1;
+    });
+    P.plan.forEach(function (a) { if (hay[a.hora + '|' + a.value]) ok++; else falta.push(a); });
+    var lecturaMala = P.plan.length > 0 && ok === 0;
+    var marca = lecturaMala ? { estado: 'error', n: 0, msg: 'No he podido leer lo guardado en Amazon (la página no terminó de cargar). No he tocado el cuadrante. Recarga y pulsa ROSTERIZAR otra vez.' } : await marcarEnCuadrante(P, falta);
+    var rech = {}; try { var prev = JSON.parse(GM_getValue('rechazados', '') || 'null'); if (prev && prev.url === P.url) rech = prev.m; } catch (e) { }
+    falta.forEach(function (a) { if (a.value && a.blk) rech[a.blk + '|' + a.value] = 1; });
+    if (falta.length && !lecturaMala) GM_setValue('rechazados', JSON.stringify({ url: P.url, m: rech }));
+    var veces = {}; P.plan.forEach(function (a) { veces[a.nombre] = (veces[a.nombre] || 0) + 1; });
     var porHora = {}; falta.forEach(function (a) { var k = a.hora; porHora[k] = (porHora[k] || 0) + 1; });
     var tot = sels.length, llenas = sels.filter(function (x) { return x.value; }).length;
     var h = '<h3>Roster ' + esc(P.fecha) + ' · ' + esc(P.est) + ' · resultado real (leído tras recargar)</h3>';
     h += '<p><b>Rutas con persona guardada: ' + llenas + ' de ' + tot + '</b> · de las ' + P.plan.length + ' que el script intentó, Amazon guardó ' + ok + ' y <span class="ip-mal">NO guardó ' + falta.length + '</span>.</p>';
     h += '<p>' + contadores().map(esc).join('<br>') + '</p>';
     if (P.errores.length) h += '<p class="ip-mal"><b>Mensaje de Amazon:</b> ' + esc(P.errores.join(' || ')) + '</p>';
-    if (falta.length) h += '<p class="ip-mal"><b>No guardados (' + falta.length + '):</b> ' + esc(falta.map(function (a) { return a.nombre + ' (' + a.hora + ')'; }).join(', ')) + '</p>';
+    if (falta.length) h += '<p class="ip-mal"><b>No guardados (' + falta.length + '):</b> ' + esc(falta.map(function (a) { return a.nombre + ' (' + a.hora + (veces[a.nombre] > 1 ? ', está ' + veces[a.nombre] + ' veces en el plan' : '') + ')'; }).join(', ')) + '</p>';
     if (P.sinMatch.length) h += '<p class="ip-mal"><b>No encontrados en Amazon:</b> ' + esc(P.sinMatch.join(', ')) + '</p>';
     if (P.sinSlot.length) h += '<p class="ip-aviso"><b>Sobran sin ruta:</b> ' + esc(P.sinSlot.join(', ')) + '</p>';
-    var csv = '\ufeffEstado;Nombre;Hora;Servicio/bloque\n' + falta.map(function (a) { return ['NO GUARDADO', a.nombre, a.hora, a.blk || a.serv].map(csvCelda).join(';'); }).concat(
+    if (falta.length) h += '<p class="ip-aviso"><b>Siguiente paso:</b> vuelve a pulsar ROSTERIZAR. Rellenará esos huecos con las personas que sobran en cada franja, sin repetir a las rechazadas.</p>';
+    if (marca.estado === 'ok') h += '<p class="ip-ok"><b>Cuadrante:</b> anotada la sección de ' + marca.bien + ' conductores y marcados con X ' + marca.n + ' que no han quedado rosterizados.' + (marca.noEnc.length ? ' <span class="ip-aviso">No he encontrado en el cuadrante: ' + esc(marca.noEnc.join(', ')) + '</span>' : '') + '</p>';
+    else if (marca.estado === 'sin_configurar') h += '<p class="ip-aviso"><b>Cuadrante:</b> sin marcar. Falta la fila MARCAR_URL en la hoja de enlaces (ver instrucciones del script de Google).</p>';
+    else if (marca.estado === 'error') h += '<p class="ip-mal"><b>Cuadrante:</b> no he podido marcar las X: ' + esc(marca.msg || '') + '</p>';
+    var csv = '\ufeffEstado;Nombre;Hora;Servicio/bloque\n' + falta.map(function (a) { return ['NO GUARDADO', a.nombre, a.hora, (a.blk || a.serv) + (veces[a.nombre] > 1 ? ' · repetido ' + veces[a.nombre] + 'x en el plan' : '')].map(csvCelda).join(';'); }).concat(
       P.sinMatch.map(function (n) { return ['NO ENCONTRADO', n, '', ''].map(csvCelda).join(';'); }),
       P.sinSlot.map(function (n) { return ['SOBRA SIN RUTA', n, '', ''].map(csvCelda).join(';'); })).join('\n');
     var texto = h.replace(/<br>/g, '\n').replace(/<[^>]+>/g, ' ');
