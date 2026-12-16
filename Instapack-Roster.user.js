@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      3.7
+// @version      4.0
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -99,6 +99,20 @@ function score(a, b) {
   if (fallos === 0) return corto.length * 10 + exactos + corto.length / largo.length;
   // un nombre de 4+ palabras puede tener una mal escrita (Angie / Angy)
   if (fallos === 1 && corto.length >= 4) return (corto.length - 1) * 10 + exactos / 10;
+  return parcial(a, b);
+}
+// Coincidencia PARCIAL (no se asigna sola; se pide confirmar):  Check "ARNALDO ENRIQUE SOLANO" (nombre + 2º nombre + apellido)
+// vs Amazon "Arnaldo Solano Rosero" (nombre + apellido + 2º apellido). Mismo nombre y los apellidos del final del Check
+// son los primeros apellidos de Amazon.
+var USAR_PARCIAL = false;
+function parcial(a, b) {
+  if (!USAR_PARCIAL || a.length < 3 || b.length < 3 || a[0] !== b[0]) return 0;
+  for (var k = a.length - 2; k >= 1; k--) {
+    if (b.length < k + 2) continue;
+    var ok = true;
+    for (var i = 0; i < k; i++) if (b[1 + i] !== a[a.length - k + i]) { ok = false; break; }
+    if (ok) return (k + 1) * 10 - 5;
+  }
   return 0;
 }
 
@@ -157,10 +171,19 @@ function parseOpcion(o, prefRe) {
 }
 
 var _cacheEmp = { ops: null, m: {} };
+var ALIAS = {};   // norm(nombre del Check/cuadrante) -> value de Amazon, confirmado a mano en la vista previa
 function emparejar(nombre, opciones) {
   if (_cacheEmp.ops !== opciones) _cacheEmp = { ops: opciones, m: {} };
   var k = norm(nombre);
-  return _cacheEmp.m[k] || (_cacheEmp.m[k] = emparejar_(nombre, opciones));
+  if (_cacheEmp.m[k]) return _cacheEmp.m[k];
+  var r = null;
+  if (ALIAS[k]) { var o = opciones.filter(function (x) { return x.value === ALIAS[k]; })[0]; if (o) r = { tipo: 'ok', o: o }; }
+  if (!r) r = emparejar_(nombre, opciones);
+  if (r.tipo === 'no') {                                     // ¿parecido con nombres/apellidos cambiados de sitio?
+    USAR_PARCIAL = true;
+    try { var p = emparejar_(nombre, opciones); if (p.tipo === 'ok') r = { tipo: 'parcial', o: p.o }; } finally { USAR_PARCIAL = false; }
+  }
+  return (_cacheEmp.m[k] = r);
 }
 function emparejar_(nombre, opciones) {
   var t = tokens(nombre), cands = [];
@@ -176,7 +199,7 @@ function emparejar_(nombre, opciones) {
  * yaAsignados: {value:1} de gente que ya está puesta en algún desplegable.
  */
 function planificar(personas, slots, opciones, yaAsignados) {
-  var res = { asig: [], sinMatch: [], ambiguos: [], sinSlot: [], ya: [], resumen: {} };
+  var res = { asig: [], sinMatch: [], ambiguos: [], posibles: [], sinSlot: [], ya: [], resumen: {} };
   var usadoValor = Object.assign({}, yaAsignados || {});
   var libres = slots.filter(function (s) { return !s.ocupado; });
   var cogidos = {};
@@ -193,6 +216,7 @@ function planificar(personas, slots, opciones, yaAsignados) {
   // primero los servicios concretos y al final los "ANY" (formadores)
   var orden = emp.filter(function (e) { return e.p.serv !== 'ANY'; }).concat(emp.filter(function (e) { return e.p.serv === 'ANY'; }));
   orden.forEach(function (e) {
+    if (e.m.tipo === 'parcial') { res.posibles.push({ nombre: e.p.nombre, o: e.m.o }); res.sinMatch.push(e.p.nombre); return; }
     if (e.m.tipo === 'no') { res.sinMatch.push(e.p.nombre); return; }
     if (e.m.tipo === 'amb') { res.ambiguos.push({ nombre: e.p.nombre, posibles: e.m.posibles }); return; }
     if (usadoValor[e.m.o.value]) { res.ya.push(e.p.nombre); return; }
@@ -261,7 +285,7 @@ function elegirPersona(pool, min) {
  */
 function planificarHoras(personas, slots, opciones, excluir) {
   excluir = excluir || {};
-  var res = { asig: [], sinMatch: [], ambiguos: [], sinSlot: [], ya: [], yaV: [], dup: [], rechazados: [] };
+  var res = { asig: [], sinMatch: [], ambiguos: [], posibles: [], sinSlot: [], ya: [], yaV: [], dup: [], rechazados: [] };
   ['M', 'T', 'N'].forEach(function (blk) {
     var sl = slots.filter(function (s) { return s.blk === blk; });
     var ocupados = {};
@@ -270,6 +294,7 @@ function planificarHoras(personas, slots, opciones, excluir) {
     var pool = [], vistos = {};
     personas.filter(function (p) { return p.blk === blk; }).forEach(function (p) {
       var m = emparejar(p.nombre, opciones);
+      if (m.tipo === 'parcial') { if (!res.posibles.some(function (x) { return x.nombre === p.nombre; })) res.posibles.push({ nombre: p.nombre, o: m.o }); res.sinMatch.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }
       if (m.tipo === 'no') { res.sinMatch.push(p.nombre + ' (' + NOMBRES_BLQ[blk] + ')'); return; }
       if (m.tipo === 'amb') { res.ambiguos.push({ nombre: p.nombre, blk: blk, posibles: m.posibles }); return; }
       var v = m.o.value;
@@ -295,7 +320,7 @@ function planificarHoras(personas, slots, opciones, excluir) {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { parseCSV: parseCSV, leerCheckDiario: leerCheckDiario, parseOpcion: parseOpcion, planificar: planificar, emparejar: emparejar,
+  module.exports = { setAlias: function (a) { ALIAS = a || {}; }, parseCSV: parseCSV, leerCheckDiario: leerCheckDiario, parseOpcion: parseOpcion, planificar: planificar, emparejar: emparejar,
     leerCuadrante: leerCuadrante, planificarHoras: planificarHoras, minDe12: minDe12, minDe24: minDe24, bloqueDeMin: bloqueDeMin };
 }
 
@@ -305,6 +330,29 @@ if (typeof module !== 'undefined') {
   if (typeof window === 'undefined' || typeof GM_xmlhttpRequest === 'undefined') return;
 
   var NOMBRES_SERV = { STD: 'Standard', SWA: 'SWA Commingled', LE: 'Low Emission' };
+  try { ALIAS = JSON.parse(GM_getValue('alias', '') || '{}') || {}; } catch (e) { ALIAS = {}; }
+
+  // Bloque de la vista previa: nombres que se parecen pero no son idénticos -> el jefe de tráfico confirma con una casilla.
+  // Lo confirmado se recuerda en este navegador (siguientes días ya sale solo).
+  function htmlPosibles(plan) {
+    if (!plan.posibles || !plan.posibles.length) return '';
+    return '<div style="border:2px solid #b06000;border-radius:6px;padding:6px 10px;margin:6px 0"><b class="ip-aviso">¿Es la misma persona? (' + plan.posibles.length + ')</b> Marca solo los que estés seguro:<br>' +
+      plan.posibles.map(function (x, i) { return '<label><input type="checkbox" class="ip-pos" data-i="' + i + '"> ' + esc(x.nombre) + ' &nbsp;→&nbsp; <b>' + esc(x.o.nombre) + '</b></label>'; }).join('<br>') +
+      '<br><button class="ip-sec" id="ip-posok" style="margin-top:6px">Confirmar marcados y recalcular</button></div>';
+  }
+  function activarPosibles(plan) {
+    var b = document.getElementById('ip-posok'); if (!b) return;
+    b.onclick = function () {
+      var n = 0;
+      Array.prototype.forEach.call(document.querySelectorAll('.ip-pos'), function (c) {
+        if (!c.checked) return; var x = plan.posibles[+c.getAttribute('data-i')]; ALIAS[norm(x.nombre)] = x.o.value; n++;
+      });
+      if (!n) { alert('No has marcado ninguno.'); return; }
+      GM_setValue('alias', JSON.stringify(ALIAS));
+      _cacheEmp = { ops: null, m: {} };
+      abrir();
+    };
+  }
 
   // Estaciones: se reconocen por el serviceAreaId de la URL.
   //  - 'servicios': DMZ4, roster por servicio (Standard / SWA / Low Emission) desde el Check Diario mensual.
@@ -450,7 +498,20 @@ if (typeof module !== 'undefined') {
     document.body.appendChild(btn4);
   }
 
-  function esperar(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
+  // Chrome frena los temporizadores de las pestañas en segundo plano (hasta 1 vez por minuto): si el jefe de tráfico
+  // cambia de pestaña, 14 secciones pueden tardar 20+ minutos. Un Worker no sufre ese freno; si no se puede crear, setTimeout.
+  var relojW = null, relojN = 0, relojCb = {};
+  try {
+    relojW = new Worker(URL.createObjectURL(new Blob(['onmessage=function(e){setTimeout(function(){postMessage(e.data.id)},e.data.ms)}'], { type: 'text/javascript' })));
+    relojW.onmessage = function (e) { var f = relojCb[e.data]; delete relojCb[e.data]; if (f) f(); };
+  } catch (e) { relojW = null; }
+  function esperar(ms) {
+    return new Promise(function (ok) {
+      if (!relojW) { setTimeout(ok, ms); return; }
+      var id = ++relojN; relojCb[id] = ok;
+      try { relojW.postMessage({ id: id, ms: ms }); } catch (e) { delete relojCb[id]; setTimeout(ok, ms); }
+    });
+  }
   // El botón GUARDAR (a.typeFive dentro de .rosterUpdateButtons) del servicio al que pertenece un desplegable.
   function botonGuardar(sel) {
     for (var e = sel, k = 0; e && k < 16; e = e.parentElement, k++) {
@@ -602,6 +663,7 @@ if (typeof module !== 'undefined') {
     var movidos = plan.asig.filter(function (a) { return a.movido; });
     if (plan.sinMatch.length) h += '<p class="ip-mal"><b>No encuentro en Amazon (' + plan.sinMatch.length + '):</b> ' + esc(plan.sinMatch.join(', ')) + '</p>';
     if (plan.ambiguos.length) h += '<p class="ip-mal"><b>Nombre ambiguo (' + plan.ambiguos.length + '):</b> ' + esc(plan.ambiguos.map(function (a) { return a.nombre + ' → ' + a.posibles.join(' / '); }).join('; ')) + '</p>';
+    h += htmlPosibles(plan);
     if (plan.rechazados && plan.rechazados.length) h += '<p class="ip-aviso"><b>Excluidos porque Amazon los rechazó (horas) (' + plan.rechazados.length + '):</b> ' + esc(plan.rechazados.join(', ')) + '</p>';
     if (plan.dup.length) h += '<p class="ip-aviso"><b>Repetidos en el cuadrante (' + plan.dup.length + '):</b> ' + esc(plan.dup.join(', ')) + '</p>';
     if (plan.sinSlot.length) h += '<p class="ip-aviso"><b>Sobran, sin ruta (' + plan.sinSlot.length + '):</b> ' + esc(plan.sinSlot.join(', ')) + '</p>';
@@ -618,6 +680,7 @@ if (typeof module !== 'undefined') {
     caja(h);
     document.getElementById('ip-c').onclick = cerrar;
     activar(plan, pag, pestana, est, personas);
+    activarPosibles(plan);
   }
 
 
@@ -691,6 +754,7 @@ if (typeof module !== 'undefined') {
     }));
     if (plan.sinMatch.length) h += '<p class="ip-mal"><b>No encuentro en Amazon (' + plan.sinMatch.length + '):</b> ' + esc(plan.sinMatch.join(', ')) + '</p>';
     if (plan.ambiguos.length) h += '<p class="ip-mal"><b>Nombre ambiguo (' + plan.ambiguos.length + '):</b> ' + esc(plan.ambiguos.map(function (a) { return a.nombre + ' → ' + a.posibles.join(' / '); }).join('; ')) + '</p>';
+    h += htmlPosibles(plan);
     if (plan.sinSlot.length) h += '<p class="ip-aviso"><b>Sin ruta libre (' + plan.sinSlot.length + '):</b> ' + esc(plan.sinSlot.join(', ')) + '</p>';
     if (plan.ya.length) h += '<p class="ip-ok">Ya estaban asignados: ' + esc(plan.ya.join(', ')) + '</p>';
     h += tabla(['Servicio', 'Hora', 'Check Diario', 'Asociado en Amazon'], plan.asig.map(function (a) { return [NOMBRES_SERV[a.serv], a.hora, a.nombre, a.amazon]; }));
@@ -700,6 +764,7 @@ if (typeof module !== 'undefined') {
     caja(h);
     document.getElementById('ip-c').onclick = cerrar;
     activar(plan, pag, pestana.replace('.', '/'), est, personas);
+    activarPosibles(plan);
   }
 
   // Conecta los botones "Rellenar" y "Rellenar y guardar" de la vista previa.
@@ -720,7 +785,7 @@ if (typeof module !== 'undefined') {
       if (!confirm('¿Rellenar y GUARDAR en Amazon el roster del ' + fechaTxt + ' (' + plan.asig.length + ' rutas)?')) return;
       var items = plan.asig.map(function (a) { return { sel: pag.sels[a.idx], value: a.value }; }).filter(function (x) { return x.sel && !x.sel.value; });
       var grupos = await guardarPorSecciones(items, pag.sels, function (i, n) {
-        caja('<h3>Guardando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p>');
+        caja('<h3>Guardando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p><p class="ip-aviso">Deja esta pestaña <b>a la vista</b> hasta que termine: si cambias de pestaña o minimizas Chrome, va mucho más lento.</p>'); document.title = '(' + i + '/' + n + ') Rosterizando…';
       });
       var errores = []; grupos.forEach(function (g) { if (g.error && errores.indexOf(g.error) < 0) errores.push(g.error); });
       try {
