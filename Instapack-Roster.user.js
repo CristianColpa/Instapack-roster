@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      4.0
+// @version      4.1
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -1006,7 +1006,7 @@ if (typeof module !== 'undefined') {
     if (!url) return { estado: 'sin_configurar', n: items.length };
     return new Promise(function (ok) {
       GM_xmlhttpRequest({
-        method: 'POST', url: url, headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        method: 'POST', url: url, headers: { 'Content-Type': 'text/plain;charset=utf-8' }, anonymous: true,
         data: JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items }),
         onload: function (r) {
           try { var j = JSON.parse(r.responseText); ok(j.ok ? { estado: 'ok', n: nX, bien: bien, noEnc: j.noEncontrados || [] } : { estado: 'error', n: items.length, msg: j.error }); }
