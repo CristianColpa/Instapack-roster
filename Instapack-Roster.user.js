@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar desde el Check Diario
 // @namespace    instapack
-// @version      4.1
+// @version      4.2
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -1004,15 +1004,27 @@ if (typeof module !== 'undefined') {
       });
     } catch (e) { return { estado: 'error', n: items.length, msg: e.message }; }
     if (!url) return { estado: 'sin_configurar', n: items.length };
+    var cuerpo = JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items });
+    var tratar = function (txt) {
+      try { var j = JSON.parse(txt); return j.ok ? { estado: 'ok', n: nX, bien: bien, noEnc: j.noEncontrados || [] } : { estado: 'error', n: items.length, msg: j.error }; }
+      catch (e) { return { estado: 'error', n: items.length, msg: 'Respuesta no válida del script de Google: ' + String(txt || '').slice(0, 120) }; }
+    };
+    // Plan B: la propia página, sin sesión de Google.
+    var planB = function (detalle) {
+      return fetch(url, { method: 'POST', body: cuerpo, credentials: 'omit', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' } })
+        .then(function (r) { return r.text(); }).then(tratar)
+        .catch(function (e) { return { estado: 'error', n: items.length, msg: 'No se pudo conectar con el script de Google (v' + ((typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '?') + '; ' + detalle + '; plan B: ' + e.message + ')' }; });
+    };
     return new Promise(function (ok) {
       GM_xmlhttpRequest({
-        method: 'POST', url: url, headers: { 'Content-Type': 'text/plain;charset=utf-8' }, anonymous: true,
-        data: JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items }),
+        method: 'POST', url: url, headers: { 'Content-Type': 'text/plain;charset=utf-8' }, anonymous: true, timeout: 40000,
+        data: cuerpo,
         onload: function (r) {
-          try { var j = JSON.parse(r.responseText); ok(j.ok ? { estado: 'ok', n: nX, bien: bien, noEnc: j.noEncontrados || [] } : { estado: 'error', n: items.length, msg: j.error }); }
-          catch (e) { ok({ estado: 'error', n: items.length, msg: 'Respuesta no válida del script de Google' }); }
+          if (r.status >= 200 && r.status < 300 && /^\s*\{/.test(r.responseText || '')) ok(tratar(r.responseText));
+          else planB('HTTP ' + r.status + ' ' + String(r.finalUrl || '').slice(0, 60)).then(ok);
         },
-        onerror: function () { ok({ estado: 'error', n: items.length, msg: 'No se pudo conectar con el script de Google' }); }
+        onerror: function (e) { planB('error ' + ((e && (e.error || e.status)) || '?')).then(ok); },
+        ontimeout: function () { planB('tiempo agotado').then(ok); }
       });
     });
   }
