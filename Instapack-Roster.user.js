@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Instapack · Rosterizar desde el Check Diario
+// @name         Instapack · Rosterizar
 // @namespace    instapack
-// @version      4.2
+// @version      4.3
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
@@ -23,7 +23,8 @@
  *    con los siguientes del cuadrante.
  *  Siempre enseña una vista previa. "Rellenar" solo rellena; "Rellenar y guardar" además
  *  pulsa GUARDAR en cada sección, previa confirmación.
- *  Enlaces: hoja central ENLACES (DMZ4: "2026-12 | enlace"; VAD7: una fila "VES3 | enlace" por semana).
+ *  Enlaces: hoja central ENLACES (DMZ4: "2026-12 | enlace"; VAD7: una sola fila "VES3 | enlace actual | enlace anterior",
+ *    que se actualiza sola cuando alguien pega el cuadrante de la semana nueva; necesita la fila ENLACE_URL).
  * ===================================================================== */
 
 /* ---------------------------- LÓGICA PURA ---------------------------- */
@@ -428,12 +429,35 @@ if (typeof module !== 'undefined') {
     return m ? m[2] + '.' + m[1] : null;
   }
 
+  // "01/01", "1/1", "1.1" -> "1-1" (día-mes), para que dé igual cómo esté escrita la pestaña.
+  function claveDia(t) {
+    var m = String(t).trim().match(/^0?(\d{1,2})\s*[.\/-]\s*0?(\d{1,2})$/);
+    return m ? m[1] + '-' + m[2] : null;
+  }
+  // Nombres reales de las pestañas visibles de un libro (null si no se pueden leer).
+  async function nombresPestanas(id) {
+    try {
+      var h = await gmGet('https://docs.google.com/spreadsheets/d/' + id + '/htmlview'), out = [], re = /items\.push\(\{\s*name:\s*"((?:[^"\\]|\\.)*)"/g, m;
+      while ((m = re.exec(h))) out.push(m[1].replace(/\\x([0-9a-f]{2})/gi, function (_, x) { return String.fromCharCode(parseInt(x, 16)); }).replace(/\\(.)/g, '$1'));
+      return out.length ? out : null;
+    } catch (e) { return null; }
+  }
+
+  var pestanaReal = '';   // nombre exacto de la última pestaña leída ("1/1" aunque se pidiera "01/01")
   async function bajarPestana(id, pestana) {
     var base = 'https://docs.google.com/spreadsheets/d/' + id + '/gviz/tq?tqx=out:csv&headers=0&sheet=';
-    var txt = await gmGet(base + encodeURIComponent(pestana));
-    if (/<html|<!DOCTYPE/i.test(txt.slice(0, 200))) throw new Error('Google pide iniciar sesión o no tienes acceso al Check Diario. Abre el Check Diario en otra pestaña con tu cuenta y vuelve a probar.');
-    var falsa = await gmGet(base + encodeURIComponent('zz_no_existe_' + Date.now()));
-    if (falsa === txt) throw new Error('No existe la pestaña ' + pestana + ' en ese Check Diario. ¿Está creada la plantilla de ese día? ¿Es el enlace del mes correcto?');
+    var nombres = await nombresPestanas(id), k = claveDia(pestana);
+    var real = (nombres || []).filter(function (n) { return n === pestana; })[0] ||
+      (nombres || []).filter(function (n) { return k && claveDia(n) === k; })[0];
+    var txt = await gmGet(base + encodeURIComponent(real || pestana));
+    if (/<html|<!DOCTYPE/i.test(txt.slice(0, 200))) throw new Error('Google pide iniciar sesión o no tienes acceso a la hoja. Ábrela en otra pestaña con tu cuenta y vuelve a probar.');
+    // Si se pide una pestaña que no existe, Google devuelve la PRIMERA del libro sin avisar. Solo hace falta esta
+    // comprobación cuando la pestaña no está en la lista (si está y es la primera, saldría igual que la falsa).
+    if (!real) {
+      var falsa = await gmGet(base + encodeURIComponent('zz_no_existe_' + Date.now()));
+      if (falsa === txt) throw new Error('No existe la pestaña ' + pestana + ' en esa hoja. ¿Está creada la plantilla de ese día? ¿Es el enlace correcto?');
+    }
+    pestanaReal = real || pestana;
     return txt;
   }
 
@@ -569,18 +593,25 @@ if (typeof module !== 'undefined') {
 
   /* ---------- modo por horas (VAD7 / VES3) ---------- */
 
-  // Enlaces del cuadrante semanal: en la hoja central, una fila "VES3 | enlace" por semana (la última fila es la más reciente).
+  // Enlaces del cuadrante semanal: en la hoja central, fila "VES3 | enlace actual | enlace anterior".
+  var idsCentral = null, cfgEnlace = {}, avisoEnlace = '';   // null = no se ha podido leer la hoja central
   async function candidatosCuadrante(est) {
     var ids = [];
+    idsCentral = null; cfgEnlace = {};
     try {
       var txt = await gmGet('https://docs.google.com/spreadsheets/d/' + HOJA_ENLACES + '/gviz/tq?tqx=out:csv&headers=0');
       if (!/<html|<!DOCTYPE/i.test(txt.slice(0, 200))) {
         parseCSV(txt).forEach(function (f) {
-          if (String(f[0] || '').trim().toUpperCase() !== est.codigo) return;
-          var m = String(f[1] || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
-          if (m) ids.push(m[1]);
+          var k = String(f[0] || '').trim().toUpperCase();
+          if (k === 'ENLACE_URL' || k === 'MARCAR_TOKEN') cfgEnlace[k] = String(f[1] || '').trim();
+          if (k !== est.codigo) return;
+          [f[2], f[1]].forEach(function (c) {                  // anterior y actual; luego se invierte: primero el actual
+            var m = String(c || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+            if (m) ids.push(m[1]);
+          });
         });
         ids.reverse();
+        idsCentral = ids.slice();
       }
     } catch (e) { /* sin hoja central: se usa el enlace guardado o se pide */ }
     var g = GM_getValue('cuadrante_' + est.codigo, '');
@@ -588,8 +619,26 @@ if (typeof module !== 'undefined') {
     return ids;
   }
 
-  function pedirEnlaceCuadrante(est) {
-    var txt = prompt('Pega el enlace del cuadrante semanal de ' + (est.nombre || est.codigo) + ' (Google Sheets, el de esta semana):', '');
+  // Guarda en la línea del centro de la hoja central el cuadrante que acaba de funcionar, para que nadie más tenga que pegarlo.
+  // Solo con días de hoy en adelante: consultar una semana pasada no debe cambiar el enlace de todos.
+  async function compartirEnlace(est, id) {
+    var f = fechaPagina();
+    if (!idsCentral || idsCentral.indexOf(id) >= 0 || !f || (f.aa + '-' + f.mm + '-' + f.dd) < hoyISO()) return '';
+    if (!cfgEnlace.ENLACE_URL) return 'El enlace se ha guardado solo en este navegador: falta la fila ENLACE_URL en la hoja de enlaces.';
+    var r = await new Promise(function (ok) {
+      GM_xmlhttpRequest({
+        method: 'POST', url: cfgEnlace.ENLACE_URL, headers: { 'Content-Type': 'text/plain;charset=utf-8' }, anonymous: true, timeout: 20000,
+        data: JSON.stringify({ token: cfgEnlace.MARCAR_TOKEN || '', centro: est.codigo, libro: id }),
+        onload: function (x) { try { ok(JSON.parse(x.responseText)); } catch (e) { ok({ error: 'respuesta no válida del script de Google' }); } },
+        onerror: function () { ok({ error: 'sin conexión con el script de Google' }); },
+        ontimeout: function () { ok({ error: 'el script de Google no responde' }); }
+      });
+    });
+    return r.ok ? 'Enlace de la semana actualizado en la hoja de enlaces para todo el equipo.' : 'El enlace se ha guardado solo en este navegador (' + (r.error || 'error') + ').';
+  }
+
+  function pedirEnlaceCuadrante(est, dia) {
+    var txt = prompt('Pega el enlace del cuadrante semanal de ' + (est.nombre || est.codigo) + ' (Google Sheets, ' + (dia ? 'el de la semana del ' + dia : 'el de esta semana') + '):', '');
     var m = txt && txt.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
     if (txt && !m) alert('Ese enlace no parece de Google Sheets.');
     if (m) GM_setValue('cuadrante_' + est.codigo, m[1]);
@@ -597,15 +646,15 @@ if (typeof module !== 'undefined') {
   }
   GM_registerMenuCommand('Cambiar enlace del cuadrante semanal (VAD7)', function () { var e = ESTACIONES['2b6b4492-45a9-43f1-89f1-9e41e0562aab']; pedirEnlaceCuadrante(e); });
 
-  var libroCuadrante = '';
+  var libroCuadrante = '', pestanaCuadrante = '';
   async function bajarCuadrante(est, pestana) {
     var ultimo = null, ids = await candidatosCuadrante(est);
     for (var intento = 0; intento < 2; intento++) {
       for (var i = 0; i < ids.length; i++) {
-        try { var csvOk = await bajarPestana(ids[i], pestana); libroCuadrante = ids[i]; return csvOk; } catch (e) { ultimo = e; if (/iniciar sesi/.test(e.message)) throw e; }
+        try { var csvOk = await bajarPestana(ids[i], pestana); libroCuadrante = ids[i]; pestanaCuadrante = pestanaReal; avisoEnlace = await compartirEnlace(est, ids[i]); return csvOk; } catch (e) { ultimo = e; if (/iniciar sesi/.test(e.message)) throw e; }
       }
       if (intento === 0) {                                    // ninguna semana tiene esa pestaña: pedir el enlace
-        var nuevo = pedirEnlaceCuadrante(est);
+        var nuevo = pedirEnlaceCuadrante(est, pestana);
         if (!nuevo) break;
         ids = [nuevo];
       }
@@ -646,6 +695,7 @@ if (typeof module !== 'undefined') {
   function pintarHoras(est, pestana, personas, pag, plan) {
     var h = '<h3>Rosterizar ' + pestana + ' · ' + esc(est.nombre || est.codigo) + ' · vista previa</h3>';
     h += '<p>' + personas.length + ' turnos en el cuadrante · ' + pag.slots.length + ' rutas en Amazon.</p>';
+    if (avisoEnlace) h += '<p class="ip-aviso">' + esc(avisoEnlace) + '</p>';
     var grupos = {}, orden = [];
     pag.slots.forEach(function (s) {
       var k = s.blk + s.min;
@@ -729,7 +779,7 @@ if (typeof module !== 'undefined') {
       await guardarPorSecciones(items, todos, function (i, n) {
         caja('<h3>Vaciando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p>');
       });
-      if (est && est.modo === 'horas') { try { var fv = fechaPagina(); await bajarCuadrante(est, fv.dd + '/' + fv.mm); await enviarMarcas(libroCuadrante, fv.dd + '/' + fv.mm, [], 0, 0); } catch (e) { } }
+      if (est && est.modo === 'horas') { try { var fv = fechaPagina(); await bajarCuadrante(est, fv.dd + '/' + fv.mm); await enviarMarcas(libroCuadrante, pestanaCuadrante, [], 0, 0); } catch (e) { } }
       var cont = contadores();
       caja('<h3>Hecho</h3><p>Quitados ' + sels.length + ' conductores y guardado en cada sección.</p>' +
         '<p><b>Comprueba que quedó vacío:</b> los contadores deben mostrar 0 Asignada.</p>' +
@@ -791,7 +841,7 @@ if (typeof module !== 'undefined') {
       try {
         GM_setValue('pendiente', JSON.stringify({
           t: Date.now(), url: location.search, est: est.codigo, fecha: fechaTxt, errores: errores, libro: libroCuadrante,
-          pestana: (function () { var f = fechaPagina(); return f ? f.dd + '/' + f.mm : ''; })(),
+          pestana: pestanaCuadrante,
           yaV: plan.yaV || [],
           todos: (est.modo === 'horas' ? personas : []).map(function (p) { var m = emparejar(p.nombre, pag.opciones); return { nombre: p.nombre, blk: p.blk, value: m.tipo === 'ok' ? m.o.value : '' }; }),
           amb: (plan.ambiguos || []).map(function (x) { return { nombre: x.nombre, blk: x.blk }; }),
@@ -915,7 +965,7 @@ if (typeof module !== 'undefined') {
     var filasRes = orden.map(function (k) { var r = res[k]; return [r.franja + ' ' + r.hora, r.rutas, r.asig, r.rutas - r.asig]; });
     var totRutas = pag.sels.length, totAsig = filasRes.reduce(function (t, f) { return t + f[2]; }, 0);
     var encab = ['Estado', 'Franja', 'Hora', 'Conductor (cuadrante)', 'Asociado en Amazon', 'Nota'];
-    var csv = '﻿' + [['Fecha del roster', fechaTxt], ['Centro', est.nombre || est.codigo], ['Generado', ahora.toLocaleString('es-ES')],
+    var csv = '\ufeff' + [['Fecha del roster', fechaTxt], ['Centro', est.nombre || est.codigo], ['Generado', ahora.toLocaleString('es-ES')],
       ['Rutas asignadas', totAsig + ' de ' + totRutas]].map(function (r) { return r.map(csvCelda).join(';'); }).join('\n') + '\n\n' +
       [encab].concat(detalle).map(function (r) { return r.map(csvCelda).join(';'); }).join('\n');
     var nombreArchivo = 'Roster_' + est.codigo + '_' + fechaTxt.replace('/', '-') + '.csv';
@@ -1037,7 +1087,7 @@ if (typeof module !== 'undefined') {
     if (confirmar && !confirm('¿Borrar del cuadrante (pestaña ' + pestana + ') las secciones y X del rosterizado?')) return;
     caja('<h3>Limpiando cuadrante ' + pestana + '…</h3>');
     try { await bajarCuadrante(est, pestana); } catch (e) { caja('<h3>Limpiar cuadrante</h3><p class="ip-mal">' + esc(e.message) + '</p><button class="ip-sec" id="ip-c">Cerrar</button>'); document.getElementById('ip-c').onclick = cerrar; return; }
-    var r = await enviarMarcas(libroCuadrante, pestana, [], 0, 0);
+    var r = await enviarMarcas(libroCuadrante, pestanaCuadrante, [], 0, 0);
     var msg = r.estado === 'ok' ? '<p class="ip-ok">Hecho: el cuadrante ' + pestana + ' ya no tiene anotaciones del rosterizado.</p>'
       : r.estado === 'sin_configurar' ? '<p class="ip-aviso">Falta la fila MARCAR_URL en la hoja de enlaces.</p>'
       : '<p class="ip-mal">No he podido limpiar: ' + esc(r.msg || '') + '</p>';
