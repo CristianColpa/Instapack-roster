@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar
 // @namespace    instapack
-// @version      4.3
+// @version      4.4
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
-// @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) desde el cuadrante semanal.
+// @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) y VAD4 desde el cuadrante semanal.
 // @match        https://logistics.amazon.es/scheduling*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -21,6 +21,7 @@
  *  VAD7 (VES3 en Amazon): lee la pestaña del día (DD/MM) del cuadrante semanal y reparte
  *    por horas de entrada (mañana / tarde / noche). Si a una hora le falta gente se sigue
  *    con los siguientes del cuadrante.
+ *  VAD4: igual que VES3 pero con 4 ciclos (C1 mañana, C2 segunda vuelta, C3 tarde, C4 noche).
  *  Siempre enseña una vista previa. "Rellenar" solo rellena; "Rellenar y guardar" además
  *  pulsa GUARDAR en cada sección, previa confirmación.
  *  Enlaces: hoja central ENLACES (DMZ4: "2026-12 | enlace"; VAD7: una sola fila "VES3 | enlace actual | enlace anterior",
@@ -249,14 +250,20 @@ function minDe12(txt) {                       // "7:30 pm" -> 1170
   return h * 60 + (+m[2]);
 }
 function bloqueDeMin(m) { return m < 720 ? 'M' : m < 1080 ? 'T' : 'N'; }   // mañana / tarde / noche
-var NOMBRES_BLQ = { M: 'Mañana', T: 'Tarde', N: 'Noche' };
+// VAD4: 4 ciclos. C1 hasta 10:29, C2 hasta 13:59, C3 hasta 17:59, C4 el resto.
+function cicloDeMin(m) { return m < 630 ? 'C1' : m < 840 ? 'C2' : m < 1080 ? 'C3' : 'C4'; }
+var NOMBRES_BLQ = { M: 'Mañana', T: 'Tarde', N: 'Noche', C1: 'Ciclo 1', C2: 'Ciclo 2', C3: 'Ciclo 3', C4: 'Ciclo 4' };
+// Columnas del cuadrante (0 = A). VES3: mañana C/E, tarde I/K, noche L/N (F-H es el turno intermedio, no se rosteriza).
+var COLS_VES3 = [{ blk: 'M', h: 2, n: 4 }, { blk: 'T', h: 8, n: 10 }, { blk: 'N', h: 11, n: 13 }];
+// VAD4: C1 C/E, C2 F/H, C3 I/K, C4 L/N.
+var COLS_VAD4 = [{ blk: 'C1', h: 2, n: 4 }, { blk: 'C2', h: 5, n: 7 }, { blk: 'C3', h: 8, n: 10 }, { blk: 'C4', h: 11, n: 13 }];
 
 /** Cuadrante semanal: filas FU1..FUn. Mañana: hora col C, nombre col E. Tarde: hora I, nombre K. Noche: hora L, nombre N. */
-function leerCuadrante(filas) {
-  var BLQ = [{ blk: 'M', h: 2, n: 4 }, { blk: 'T', h: 8, n: 10 }, { blk: 'N', h: 11, n: 13 }];
+function leerCuadrante(filas, cols) {
+  var BLQ = cols || COLS_VES3;
   var out = [];
   filas.forEach(function (f) {
-    if (!/^FU\d+$/i.test(String(f[1] || '').trim())) return;
+    if (!/^FU\s*\d+$/i.test(String(f[1] || '').trim())) return;   // "FU1" o "FU 1"
     BLQ.forEach(function (b) {
       var nombre = String(f[b.n] || '').trim();
       if (!nombre) return;
@@ -284,10 +291,10 @@ function elegirPersona(pool, min) {
  * personas: leerCuadrante()   slots: [{idx, hora, min, blk, ocupado, valor}]   opciones: parseOpcion[]
  * Cada bloque (mañana/tarde/noche) se reparte por separado: una misma persona puede estar en tarde y en noche.
  */
-function planificarHoras(personas, slots, opciones, excluir) {
+function planificarHoras(personas, slots, opciones, excluir, bloques) {
   excluir = excluir || {};
   var res = { asig: [], sinMatch: [], ambiguos: [], posibles: [], sinSlot: [], ya: [], yaV: [], dup: [], rechazados: [] };
-  ['M', 'T', 'N'].forEach(function (blk) {
+  (bloques || ['M', 'T', 'N']).forEach(function (blk) {
     var sl = slots.filter(function (s) { return s.blk === blk; });
     var ocupados = {};
     sl.forEach(function (s) { if (s.ocupado) ocupados[s.valor] = 1; });
@@ -322,7 +329,7 @@ function planificarHoras(personas, slots, opciones, excluir) {
 
 if (typeof module !== 'undefined') {
   module.exports = { setAlias: function (a) { ALIAS = a || {}; }, parseCSV: parseCSV, leerCheckDiario: leerCheckDiario, parseOpcion: parseOpcion, planificar: planificar, emparejar: emparejar,
-    leerCuadrante: leerCuadrante, planificarHoras: planificarHoras, minDe12: minDe12, minDe24: minDe24, bloqueDeMin: bloqueDeMin };
+    leerCuadrante: leerCuadrante, planificarHoras: planificarHoras, minDe12: minDe12, minDe24: minDe24, bloqueDeMin: bloqueDeMin, cicloDeMin: cicloDeMin, COLS_VAD4: COLS_VAD4 };
 }
 
 /* ------------------------------ INTERFAZ ------------------------------ */
@@ -360,7 +367,11 @@ if (typeof module !== 'undefined') {
   //  - 'horas':     VAD7 (VES3 en Amazon), roster por hora de entrada desde el cuadrante semanal.
   var ESTACIONES = {
     '2215889f-5271-48e8-ab0d-6d56fdb3cb7f': { codigo: 'DMZ4', modo: 'servicios', pref: /\(DMZ4\)/i },
-    '2b6b4492-45a9-43f1-89f1-9e41e0562aab': { codigo: 'VES3', nombre: 'VAD7 (VES3 en Amazon)', modo: 'horas', pref: /\((VAD7|VES3)\)/i }
+    '2b6b4492-45a9-43f1-89f1-9e41e0562aab': { codigo: 'VES3', nombre: 'VAD7 (VES3 en Amazon)', modo: 'horas', pref: /\((VAD7|VES3)\)/i,
+      cols: COLS_VES3, bloques: ['M', 'T', 'N'], blq: bloqueDeMin, marcar: true },
+    // VAD4: 4 ciclos; los conductores vienen de VAD4, VAD7, VAD5 (rush) y Amazon Logistics (28823).
+    'c6fe4829-db7c-451d-af2d-ab485ac9052f': { codigo: 'VAD4', nombre: 'VAD4', modo: 'horas', pref: /\((VAD4|VAD7|VAD5|VES3|28823)\)/i,
+      cols: COLS_VAD4, bloques: ['C1', 'C2', 'C3', 'C4'], blq: cicloDeMin, marcar: false }
   };
   function estacion() {
     return ESTACIONES[new URLSearchParams(location.search).get('serviceAreaId')] || null;
@@ -473,7 +484,8 @@ if (typeof module !== 'undefined') {
     return t;
   }
 
-  function leerPagina(pref) {
+  function leerPagina(pref, blq) {
+    blq = blq || bloqueDeMin;
     var sels = Array.prototype.slice.call(document.querySelectorAll('select.selectAssociate'));
     var slots = [], opciones = null, ya = {};
     sels.forEach(function (s, i) {
@@ -487,7 +499,7 @@ if (typeof module !== 'undefined') {
       var serv = /low emission/i.test(titulo) ? 'LE' : /swa|commingled/i.test(titulo) ? 'SWA' : 'STD';
       if (s.value) ya[s.value] = 1;
       var mn = minDe12(hora);
-      slots.push({ idx: i, serv: serv, hora: hora, ocupado: !!s.value, valor: s.value, min: mn, blk: mn == null ? '?' : bloqueDeMin(mn) });
+      slots.push({ idx: i, serv: serv, hora: hora, ocupado: !!s.value, valor: s.value, min: mn, blk: mn == null ? '?' : blq(mn) });
       if (!opciones) opciones = Array.prototype.slice.call(s.options).filter(function (o) { return o.value; })
         .map(function (o) { return parseOpcion({ value: o.value, text: o.text }, pref); });
     });
@@ -514,7 +526,7 @@ if (typeof module !== 'undefined') {
   btn2.id = 'ip-btn2'; btn2.textContent = '🗑 Vaciar roster del día';
   btn2.onclick = vaciar;
   document.body.appendChild(btn2);
-  if (estacion() && estacion().modo === 'horas') {
+  if (estacion() && estacion().modo === 'horas' && estacion().marcar) {
     var btn4 = document.createElement('button');
     btn4.id = 'ip-btn4'; btn4.textContent = '🧹 Limpiar anotaciones del cuadrante';
     btn4.style.cssText = 'position:fixed;left:14px;bottom:100px;z-index:99999;background:#fff;color:#232f3e;border:2px solid #232f3e;border-radius:6px;padding:8px 12px;font:bold 12px Arial;cursor:pointer';
@@ -645,6 +657,7 @@ if (typeof module !== 'undefined') {
     return m ? m[1] : '';
   }
   GM_registerMenuCommand('Cambiar enlace del cuadrante semanal (VAD7)', function () { var e = ESTACIONES['2b6b4492-45a9-43f1-89f1-9e41e0562aab']; pedirEnlaceCuadrante(e); });
+  GM_registerMenuCommand('Cambiar enlace del cuadrante semanal (VAD4)', function () { var e = ESTACIONES['c6fe4829-db7c-451d-af2d-ab485ac9052f']; pedirEnlaceCuadrante(e); });
 
   var libroCuadrante = '', pestanaCuadrante = '';
   async function bajarCuadrante(est, pestana) {
@@ -676,14 +689,14 @@ if (typeof module !== 'undefined') {
       var csv = await bajarCuadrante(est, pestana);
       caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Leyendo la página de Amazon…</p>');
       await esperar(50);
-      var personas = leerCuadrante(parseCSV(csv));
-      var pag = leerPagina(est.pref);
+      var personas = leerCuadrante(parseCSV(csv), est.cols);
+      var pag = leerPagina(est.pref, est.blq);
       if (!pag.slots.length) throw new Error('No veo desplegables de asociados. Espera a que cargue la página y pulsa otra vez.');
       if (pag.slots.some(function (s) { return s.blk === '?'; })) throw new Error('Hay rutas sin hora de inicio legible. Avisa a Cristian.');
       if (!personas.length) throw new Error('No he encontrado conductores (filas FU1, FU2…) en la pestaña ' + pestana + ' del cuadrante.');
       caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p>Cruzando nombres con Amazon… (unos segundos)</p>');
       await esperar(50);
-      var plan = planificarHoras(personas, pag.slots, pag.opciones, leerRechazados());
+      var plan = planificarHoras(personas, pag.slots, pag.opciones, leerRechazados(), est.bloques);
       pintarHoras(est, pestana, personas, pag, plan);
     } catch (e) {
       caja('<h3>Rosterizar ' + est.codigo + ' ' + pestana + '</h3><p class="ip-mal">' + esc(e.message) + '</p><button class="ip-sec" id="ip-c">Cerrar</button> <button class="ip-sec" id="ip-l">Cambiar enlace del cuadrante</button>');
@@ -779,7 +792,7 @@ if (typeof module !== 'undefined') {
       await guardarPorSecciones(items, todos, function (i, n) {
         caja('<h3>Vaciando…</h3><p>Sección ' + i + ' de ' + n + '. No cierres ni recargues la página.</p>');
       });
-      if (est && est.modo === 'horas') { try { var fv = fechaPagina(); await bajarCuadrante(est, fv.dd + '/' + fv.mm); await enviarMarcas(libroCuadrante, pestanaCuadrante, [], 0, 0); } catch (e) { } }
+      if (est && est.modo === 'horas' && est.marcar) { try { var fv = fechaPagina(); await bajarCuadrante(est, fv.dd + '/' + fv.mm); await enviarMarcas(libroCuadrante, pestanaCuadrante, [], 0, 0); } catch (e) { } }
       var cont = contadores();
       caja('<h3>Hecho</h3><p>Quitados ' + sels.length + ' conductores y guardado en cada sección.</p>' +
         '<p><b>Comprueba que quedó vacío:</b> los contadores deben mostrar 0 Asignada.</p>' +
@@ -1015,7 +1028,7 @@ if (typeof module !== 'undefined') {
   }
 
   /* ---------- marcar con X en el cuadrante a quien no ha quedado rosterizado ---------- */
-  function blkDeTexto(t) { var m = String(t).match(/(Mañana|Tarde|Noche)\)\s*$/); return m ? { 'Mañana': 'M', 'Tarde': 'T', 'Noche': 'N' }[m[1]] : null; }
+  function blkDeTexto(t) { var m = String(t).match(/(Mañana|Tarde|Noche|Ciclo \d)\)\s*$/); return m ? ({ 'Mañana': 'M', 'Tarde': 'T', 'Noche': 'N' }[m[1]] || 'C' + m[1].slice(-1)) : null; }
   function nombreDeTexto(t) { return String(t).replace(/\s*\([^)]*\)\s*$/, '').trim(); }
   async function marcarEnCuadrante(P, falta) {
     var items = [], visto = {};
@@ -1139,7 +1152,7 @@ if (typeof module !== 'undefined') {
     });
     P.plan.forEach(function (a) { if (hay[a.hora + '|' + a.value]) ok++; else falta.push(a); });
     var lecturaMala = P.plan.length > 0 && ok === 0;
-    var marca = lecturaMala ? { estado: 'error', n: 0, msg: 'No he podido leer lo guardado en Amazon (la página no terminó de cargar). No he tocado el cuadrante. Recarga y pulsa ROSTERIZAR otra vez.' } : await marcarEnCuadrante(P, falta);
+    var marca = lecturaMala ? { estado: 'error', n: 0, msg: 'No he podido leer lo guardado en Amazon (la página no terminó de cargar). No he tocado el cuadrante. Recarga y pulsa ROSTERIZAR otra vez.' } : (estacion() && estacion().marcar === false) ? { estado: 'no_aplica', n: 0 } : await marcarEnCuadrante(P, falta);
     var rech = {}; try { var prev = JSON.parse(GM_getValue('rechazados', '') || 'null'); if (prev && prev.url === P.url) rech = prev.m; } catch (e) { }
     falta.forEach(function (a) { if (a.value && a.blk) rech[a.blk + '|' + a.value] = 1; });
     if (falta.length && !lecturaMala) GM_setValue('rechazados', JSON.stringify({ url: P.url, m: rech }));
