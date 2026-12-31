@@ -15,7 +15,8 @@
  * Columnas del cuadrante: nombre mañana = E, tarde = K, noche = N.  Anotación en: mañana = F, tarde = H, noche = O.
  *
  * VAD4 (modo "abajo"): en el cuadrante no hay hueco al lado de los nombres, así que escribe una lista DEBAJO de todo
- * (debajo de los jefes de tráfico y de lo que haya): título "ANOTACIONES ROSTERIZADO dd/mm", una fila por conductor,
+ * empezando 5 filas por debajo de la fila de los jefes de tráfico (JJTT); si ahí hay datos, debajo de todo.
+ * Título "ANOTACIONES ROSTERIZADO dd/mm", una fila por conductor,
  * y en E/H/K/N lo que tiene en Ciclo 1/2/3/4 (sección o X). Cada vez la reescribe en el mismo sitio; vacía, la borra.
  */
 var TOKEN = 'CAMBIA-ESTA-CLAVE';
@@ -117,7 +118,19 @@ function escribirAbajo_(sh, d) {
     if (!por[k]) { por[k] = { n: it.n, c: {} }; orden.push(k); }
     por[k].c[it.b] = it.v || 'X';
   });
-  if (fila < 0) fila = sh.getLastRow() + 3;           // 2 filas libres por debajo de lo último escrito
+  // Sitio: 5 filas por debajo de la fila de los jefes de tráfico (la última con "JJTT").
+  var ultT = sh.getLastRow(), anchoT = Math.min(sh.getLastColumn(), 14), jj = -1;
+  if (ultT > 0) {
+    var todo = sh.getRange(1, 1, ultT, anchoT).getValues();
+    for (var q = 0; q < ultT; q++) if (todo[q].some(function (c) { return String(c).trim().toUpperCase() === 'JJTT'; })) jj = q + 1;
+  }
+  fila = jj > 0 ? jj + 5 : ultT + 3;
+  // Si en ese hueco (B..N) hay algo que no es nuestro, no se pisa: se pone debajo de todo.
+  var alto2 = (function () { var k = {}; items.forEach(function (it) { k[norm_(it.n)] = 1; }); return Object.keys(k).length + 2; })();
+  if (jj > 0 && fila <= ultT) {
+    var hueco = sh.getRange(fila, 2, Math.min(alto2, ultT - fila + 1), 13).getValues();
+    if (hueco.some(function (r) { return r.some(function (c) { return String(c).trim() !== ''; }); })) fila = ultT + 3;
+  }
   var datos = [], pesos = [];
   var vacia = function () { var a = []; for (var j = 0; j < 13; j++) a.push(''); return a; };
   var cab = vacia(); cab[0] = MARCA_ABAJO + ' ' + d.pestana; datos.push(cab); pesos.push(cab.map(function () { return 'bold'; }));
