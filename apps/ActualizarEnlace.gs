@@ -1,10 +1,10 @@
 /**
  * Actualiza la línea de un centro en la hoja ENLACES ROSTER SSD - NDM.
- * Lo llama el script de Tampermonkey cuando alguien pega el cuadrante de una semana nueva.
- * Columna A: centro · B: enlace actual · C: enlace anterior (para poder abrir días de la semana pasada).
+ * Lo llama el script de Tampermonkey cuando alguien pega el cuadrante de una semana nueva (VES3) o el Check Diario de un mes nuevo (DMZ4).
+ * Columna A: centro · B: enlace actual · C: enlace anterior (para poder abrir días de la semana o el mes pasado).
  */
 var HOJA_ENLACES = '1-TEZz1wbG_-RPIWgIxYVzuDEkoO4LXmXTzBxIETVM8M';
-var CENTROS = ['VES3', 'VAD4'];   // centros que se pueden actualizar así
+var CENTROS = ['VES3', 'VAD4', 'DMZ4'];   // centros que se pueden actualizar así
 
 function doPost(e) {
   var lock = LockService.getScriptLock();

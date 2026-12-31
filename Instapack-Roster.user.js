@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar
 // @namespace    instapack
-// @version      4.5
+// @version      4.6
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) y VAD4 desde el cuadrante semanal.
@@ -24,8 +24,9 @@
  *  VAD4: igual que VES3 pero con 4 ciclos (C1 mañana, C2 segunda vuelta, C3 tarde, C4 noche).
  *  Siempre enseña una vista previa. "Rellenar" solo rellena; "Rellenar y guardar" además
  *  pulsa GUARDAR en cada sección, previa confirmación.
- *  Enlaces: hoja central ENLACES (DMZ4: "2026-12 | enlace"; VAD7: una sola fila "VES3 | enlace actual | enlace anterior",
- *    que se actualiza sola cuando alguien pega el cuadrante de la semana nueva; necesita la fila ENLACE_URL).
+ *  Enlaces: hoja central ENLACES, una sola fila por centro: "DMZ4 | enlace actual | enlace anterior" (Check Diario del mes)
+ *    "VES3" y "VAD4 | enlace actual | enlace anterior" (cuadrante de la semana). Se actualizan solas cuando alguien pega el enlace
+ *    del mes o la semana nuevos; necesita la fila ENLACE_URL.
  * ===================================================================== */
 
 /* ---------------------------- LÓGICA PURA ---------------------------- */
@@ -266,7 +267,7 @@ function leerCuadrante(filas, cols) {
     if (!/^FU\s*\d+$/i.test(String(f[1] || '').trim())) return;   // "FU1" o "FU 1"
     BLQ.forEach(function (b) {
       var nombre = String(f[b.n] || '').trim();
-      if (!nombre) return;
+      if (!tokens(nombre).length) return;                       // vacía o solo adornos (festivos: "■ ■ ■")
       var h = String(f[b.h] || '').trim();
       out.push({ nombre: nombre, blk: b.blk, hora: horaA12(h), min: minDe24(h) });
     });
@@ -412,25 +413,8 @@ if (typeof module !== 'undefined') {
     GM_setValue('checkDiario_' + mes.clave, m[1]);
     return m[1];
   }
-  // Hoja central con el enlace de cada mes (una fila "2026-12 | enlace"). Así nadie tiene que pegar nada.
+  // Hoja central con el enlace de cada mes o semana (una fila por centro). Así nadie tiene que pegar nada.
   var HOJA_ENLACES = '1-TEZz1wbG_-RPIWgIxYVzuDEkoO4LXmXTzBxIETVM8M';
-
-  async function obtenerId() {
-    var mes = mesDeLaPagina();
-    if (!mes) return '';
-    try {
-      var txt = await gmGet('https://docs.google.com/spreadsheets/d/' + HOJA_ENLACES + '/gviz/tq?tqx=out:csv');
-      if (!/<html|<!DOCTYPE/i.test(txt.slice(0, 200))) {
-        var filas = parseCSV(txt);
-        var clave = function (k) { return filas.filter(function (f) { return String(f[0] || '').trim().toUpperCase() === k; })[0]; };
-        // Vale una fila "DMZ4 | enlace" que se cambia cada mes; si existe una fila del mes (2026-12), esa manda.
-        var fila = clave(mes.clave) && /spreadsheets\/d\//.test(String(clave(mes.clave)[1] || '')) ? clave(mes.clave) : clave('DMZ4');
-        var m = fila && String(fila[1] || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
-        if (m) return m[1];
-      }
-    } catch (e) { /* si falla la hoja central, se usa el enlace guardado o se pide */ }
-    return pedirEnlace(false);
-  }
 
   GM_registerMenuCommand('Cambiar enlace del Check Diario (mes de esta página)', function () { pedirEnlace(true); });
 
@@ -585,11 +569,9 @@ if (typeof module !== 'undefined') {
     if (est.modo === 'horas') return abrirHoras(est);
     var pestana = pestanaDeLaPagina();
     if (!pestana) { caja('<h3>Rosterizar</h3><p class="ip-mal">No encuentro la fecha en la página.</p><button class="ip-sec" onclick="document.getElementById(\'ip-fondo\').remove()">Cerrar</button>'); return; }
-    var id = await obtenerId();
-    if (!id) return;
     caja('<h3>Rosterizar ' + pestana + '</h3><p>Leyendo el Check Diario…</p>');
     try {
-      var csv = await bajarPestana(id, pestana);
+      var csv = await bajarCheck(est, pestana);
       var personas = leerCheckDiario(parseCSV(csv));
       var pag = leerPagina(est.pref);
       if (!pag.slots.length) throw new Error('No veo desplegables de asociados. Espera a que cargue la página y pulsa otra vez.');
@@ -598,35 +580,40 @@ if (typeof module !== 'undefined') {
     } catch (e) {
       caja('<h3>Rosterizar ' + pestana + '</h3><p class="ip-mal">' + esc(e.message) + '</p><button class="ip-sec" id="ip-c">Cerrar</button> <button class="ip-sec" id="ip-l">Cambiar enlace del Check Diario</button>');
       document.getElementById('ip-c').onclick = cerrar;
-      document.getElementById('ip-l').onclick = function () { pedirEnlace(true); cerrar(); };
+      document.getElementById('ip-l').onclick = function () { if (pedirEnlace(true)) abrir(); };
     }
   }
 
 
   /* ---------- modo por horas (VAD7 / VES3) ---------- */
 
-  // Enlaces del cuadrante semanal: en la hoja central, fila "VES3 | enlace actual | enlace anterior".
+  // Enlaces del centro (cuadrante semanal o Check Diario mensual): en la hoja central, fila "VES3 | enlace actual | enlace anterior".
   var idsCentral = null, cfgEnlace = {}, avisoEnlace = '';   // null = no se ha podido leer la hoja central
   async function candidatosCuadrante(est) {
     var ids = [];
-    idsCentral = null; cfgEnlace = {};
+    idsCentral = null; cfgEnlace = {}; avisoEnlace = '';
+    var mes = est.modo === 'servicios' ? mesDeLaPagina() : null, delMes = [];
     try {
       var txt = await gmGet('https://docs.google.com/spreadsheets/d/' + HOJA_ENLACES + '/gviz/tq?tqx=out:csv&headers=0');
       if (!/<html|<!DOCTYPE/i.test(txt.slice(0, 200))) {
         parseCSV(txt).forEach(function (f) {
           var k = String(f[0] || '').trim().toUpperCase();
           if (k === 'ENLACE_URL' || k === 'MARCAR_TOKEN') cfgEnlace[k] = String(f[1] || '').trim();
+          if (mes && k === mes.clave) {                        // fila propia de un mes ("2026-12 | enlace"): esa manda
+            var mm = String(f[1] || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+            if (mm) delMes.push(mm[1]);
+          }
           if (k !== est.codigo) return;
           [f[2], f[1]].forEach(function (c) {                  // anterior y actual; luego se invierte: primero el actual
             var m = String(c || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
             if (m) ids.push(m[1]);
           });
         });
-        ids.reverse();
+        ids = delMes.concat(ids.reverse());
         idsCentral = ids.slice();
       }
     } catch (e) { /* sin hoja central: se usa el enlace guardado o se pide */ }
-    var g = GM_getValue('cuadrante_' + est.codigo, '');
+    var g = GM_getValue(mes ? 'checkDiario_' + mes.clave : 'cuadrante_' + est.codigo, '');
     if (g && ids.indexOf(g) < 0) ids.push(g);
     return ids;
   }
@@ -646,7 +633,28 @@ if (typeof module !== 'undefined') {
         ontimeout: function () { ok({ error: 'el script de Google no responde' }); }
       });
     });
-    return r.ok ? 'Enlace de la semana actualizado en la hoja de enlaces para todo el equipo.' : 'El enlace se ha guardado solo en este navegador (' + (r.error || 'error') + ').';
+    return r.ok ? 'Enlace actualizado en la hoja de enlaces para todo el equipo.' : 'El enlace se ha guardado solo en este navegador (' + (r.error || 'error') + ').';
+  }
+
+  // DMZ4: baja la pestaña del día del Check Diario. Si ningún libro conocido es el de ese mes, pide el enlace (una vez) y lo comparte.
+  async function bajarCheck(est, pestana) {
+    var ids = await candidatosCuadrante(est), mesP = claveDia(pestana).split('-')[1], ultimo = null, sinAcceso = null;
+    for (var i = 0; i < ids.length; i++) {
+      try { var csv = await bajarPestana(ids[i], pestana); avisoEnlace = await compartirEnlace(est, ids[i]); return csv; }
+      catch (e) {
+        ultimo = e;
+        if (/iniciar sesi|respondió 40[13]/.test(e.message)) { sinAcceso = sinAcceso || e; continue; }
+        // El libro es el de este mes pero aún no está creado el día: pedir otro enlace no arreglaría nada.
+        var nombres = await nombresPestanas(ids[i]) || [];
+        if (nombres.some(function (n) { var k = claveDia(n); return k && k.split('-')[1] === mesP; })) throw e;
+      }
+    }
+    if (sinAcceso) throw new Error('Tu cuenta de Google no tiene acceso al Check Diario de la hoja de enlaces. Pide que te lo compartan o, si es de otro mes, pulsa «Cambiar enlace del Check Diario».');
+    var nuevo = pedirEnlace(true);
+    if (!nuevo) throw ultimo || new Error('No tengo el enlace del Check Diario de este mes.');
+    var csvN = await bajarPestana(nuevo, pestana);
+    avisoEnlace = await compartirEnlace(est, nuevo);
+    return csvN;
   }
 
   function pedirEnlaceCuadrante(est, dia) {
@@ -812,6 +820,7 @@ if (typeof module !== 'undefined') {
   function pintar(est, pestana, personas, pag, plan) {
     var h = '<h3>Rosterizar ' + pestana + ' · vista previa</h3>';
     h += '<p>' + personas.length + ' personas en el Check Diario · ' + pag.slots.length + ' rutas en Amazon.</p>';
+    if (avisoEnlace) h += '<p class="ip-aviso">' + esc(avisoEnlace) + '</p>';
     h += tabla(['Servicio', 'Rutas', 'Ya puestas', 'Se rellenan', 'Faltan'], ['STD', 'SWA', 'LE'].map(function (k) {
       var r = plan.resumen[k]; return [NOMBRES_SERV[k], r.rutas, r.yaPuestas, r.nuevas, r.faltan];
     }));
@@ -1096,7 +1105,7 @@ if (typeof module !== 'undefined') {
   // Borra del cuadrante (pestaña del día de la página) las secciones y X que escribió el script.
   async function limpiarCuadrante(confirmar) {
     var est = estacion(), f = fechaPagina();
-    if (!est || est.modo !== 'horas' || !f) { alert('Abre la página de VES3 (VAD7) o VAD4 del día que quieras limpiar.'); return; }
+    if (!est || !est.marcar || !f) { alert('Abre la página de VES3 (VAD7) o VAD4 del día que quieras limpiar.'); return; }
     var pestana = f.dd + '/' + f.mm;
     if (confirmar && !confirm('¿Borrar del cuadrante (pestaña ' + pestana + ') las secciones y X del rosterizado?')) return;
     caja('<h3>Limpiando cuadrante ' + pestana + '…</h3>');
