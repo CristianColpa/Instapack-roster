@@ -13,6 +13,10 @@
  *  Si cambias el código: Implementar -> Gestionar implementaciones -> editar -> Versión: nueva (la URL no cambia).
  *
  * Columnas del cuadrante: nombre mañana = E, tarde = K, noche = N.  Anotación en: mañana = F, tarde = H, noche = O.
+ *
+ * VAD4 (modo "abajo"): en el cuadrante no hay hueco al lado de los nombres, así que escribe una lista DEBAJO de todo
+ * (debajo de los jefes de tráfico y de lo que haya): título "ANOTACIONES ROSTERIZADO dd/mm", una fila por conductor,
+ * y en E/H/K/N lo que tiene en Ciclo 1/2/3/4 (sección o X). Cada vez la reescribe en el mismo sitio; vacía, la borra.
  */
 var TOKEN = 'CAMBIA-ESTA-CLAVE';
 var COL_NOMBRE = { M: 5, T: 11, N: 14 };   // E, K, N (empieza en 1)
@@ -35,6 +39,7 @@ function doPost(e) {
     lock.waitLock(20000);
     var sh = SpreadsheetApp.openById(d.libro).getSheetByName(d.pestana);
     if (!sh) return out({ ok: false, error: 'No existe la pestaña ' + d.pestana });
+    if (d.modo === 'abajo') return out(escribirAbajo_(sh, d));
     var ult = sh.getLastRow(), colB = sh.getRange(1, 2, ult, 1).getValues();
     var r0 = -1, r1 = -1;
     for (var r = 0; r < ult; r++) if (/^FU\d+$/i.test(String(colB[r][0]).trim())) { if (r0 < 0) r0 = r; r1 = r; }
@@ -85,6 +90,54 @@ function doPost(e) {
   } finally {
     try { lock.releaseLock(); } catch (x) { }
   }
+}
+
+var MARCA_ABAJO = 'ANOTACIONES ROSTERIZADO';
+var COL_CICLO = { C1: 5, C2: 8, C3: 11, C4: 14 };   // E, H, K, N
+function escribirAbajo_(sh, d) {
+  var props = PropertiesService.getScriptProperties(), clave = 'a|' + d.libro + '|' + d.pestana;
+  var prev = null; try { prev = JSON.parse(props.getProperty(clave) || 'null'); } catch (x) { prev = null; }
+  // Buscar el bloque anterior por su título (columna B)
+  var ult = sh.getLastRow(), fila = -1;
+  if (ult > 0) {
+    var colB = sh.getRange(1, 2, ult, 1).getValues();
+    for (var r = ult - 1; r >= 0; r--) if (String(colB[r][0]).indexOf(MARCA_ABAJO) === 0) { fila = r + 1; break; }
+  }
+  if (fila > 0) {                                      // borrar solo lo que ocupaba (B..N), sin tocar más filas
+    var alto = prev && prev.fila === fila ? prev.filas : 2;
+    var rg = sh.getRange(fila, 2, alto, 13);
+    rg.clearContent(); rg.setFontWeight('normal');
+  }
+  var items = (d.items || []).filter(function (it) { return COL_CICLO[it.b]; });
+  if (!items.length) { props.deleteProperty(clave); return { ok: true, marcados: 0, anotados: 0, noEncontrados: [] }; }
+  // Una fila por conductor, en el orden del cuadrante
+  var orden = [], por = {};
+  items.forEach(function (it) {
+    var k = norm_(it.n);
+    if (!por[k]) { por[k] = { n: it.n, c: {} }; orden.push(k); }
+    por[k].c[it.b] = it.v || 'X';
+  });
+  if (fila < 0) fila = sh.getLastRow() + 3;           // 2 filas libres por debajo de lo último escrito
+  var datos = [], pesos = [];
+  var vacia = function () { var a = []; for (var j = 0; j < 13; j++) a.push(''); return a; };
+  var cab = vacia(); cab[0] = MARCA_ABAJO + ' ' + d.pestana; datos.push(cab); pesos.push(cab.map(function () { return 'bold'; }));
+  var tit = vacia(); tit[0] = 'Conductor'; tit[3] = 'Ciclo 1'; tit[6] = 'Ciclo 2'; tit[9] = 'Ciclo 3'; tit[12] = 'Ciclo 4';
+  datos.push(tit); pesos.push(tit.map(function () { return 'bold'; }));
+  var marcadas = 0, anotadas = 0;
+  orden.forEach(function (k) {
+    var f = vacia(), w = vacia().map(function () { return 'normal'; });
+    f[0] = por[k].n;
+    Object.keys(por[k].c).forEach(function (b) {
+      var v = por[k].c[b], j = COL_CICLO[b] - 2;
+      f[j] = v; if (v === 'X') { w[j] = 'bold'; marcadas++; } else anotadas++;
+    });
+    datos.push(f); pesos.push(w);
+  });
+  if (sh.getMaxRows() < fila + datos.length) sh.insertRowsAfter(sh.getMaxRows(), fila + datos.length - sh.getMaxRows());
+  var dest = sh.getRange(fila, 2, datos.length, 13);
+  dest.setNumberFormat('@'); dest.setValues(datos); dest.setFontWeights(pesos);
+  props.setProperty(clave, JSON.stringify({ fila: fila, filas: datos.length }));
+  return { ok: true, marcados: marcadas, anotados: anotadas, noEncontrados: [] };
 }
 
 function doGet() { return ContentService.createTextOutput('Marcar rosterizados: activo'); }

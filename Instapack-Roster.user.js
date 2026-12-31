@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instapack · Rosterizar
 // @namespace    instapack
-// @version      4.4
+// @version      4.5
 // @updateURL    https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @downloadURL  https://raw.githubusercontent.com/CristianColpa/Instapack-roster/main/Instapack-Roster.user.js
 // @description  Añade un botón en Amazon Logistics (Programación de horarios) que rellena el roster del día: DMZ4 desde el Check Diario y VAD7 (VES3) y VAD4 desde el cuadrante semanal.
@@ -371,7 +371,7 @@ if (typeof module !== 'undefined') {
       cols: COLS_VES3, bloques: ['M', 'T', 'N'], blq: bloqueDeMin, marcar: true },
     // VAD4: 4 ciclos; los conductores vienen de VAD4, VAD7, VAD5 (rush) y Amazon Logistics (28823).
     'c6fe4829-db7c-451d-af2d-ab485ac9052f': { codigo: 'VAD4', nombre: 'VAD4', modo: 'horas', pref: /\((VAD4|VAD7|VAD5|VES3|28823)\)/i,
-      cols: COLS_VAD4, bloques: ['C1', 'C2', 'C3', 'C4'], blq: cicloDeMin, marcar: false }
+      cols: COLS_VAD4, bloques: ['C1', 'C2', 'C3', 'C4'], blq: cicloDeMin, marcar: true, anotar: 'abajo' }
   };
   function estacion() {
     return ESTACIONES[new URLSearchParams(location.search).get('serviceAreaId')] || null;
@@ -1040,7 +1040,7 @@ if (typeof module !== 'undefined') {
       var hh = (textoSinSelect(x.closest('.associate') || x.parentElement).match(/\d{1,2}:\d{2}\s*[ap]m/i) || [''])[0].toLowerCase().replace(/\s+/, ' ');
       var mn = minDe12(hh), h = cabeceraDe(x), t = h ? h.textContent.replace(/\s+/g, ' ').trim() : '';
       var pct = (t.match(/(\d+)\s*%/) || [])[1], nom = t.split(' - ')[0].trim();
-      if (mn != null && nom) dondeEsta[bloqueDeMin(mn) + '|' + x.value] = nom + (pct ? ' ' + pct + '%' : '');
+      if (mn != null && nom) dondeEsta[((estacion() && estacion().blq) || bloqueDeMin)(mn) + '|' + x.value] = nom + (pct ? ' ' + pct + '%' : '');
     });
     var bien = 0;
     // Todos los del cuadrante: la sección donde están en Amazon, o X si no están en ninguna ruta de su franja.
@@ -1067,7 +1067,8 @@ if (typeof module !== 'undefined') {
       });
     } catch (e) { return { estado: 'error', n: items.length, msg: e.message }; }
     if (!url) return { estado: 'sin_configurar', n: items.length };
-    var cuerpo = JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items });
+    var est = estacion(), modo = est && est.anotar === 'abajo' ? 'abajo' : '';
+    var cuerpo = JSON.stringify({ token: token, libro: libro, pestana: pestana, items: items, modo: modo });
     var tratar = function (txt) {
       try { var j = JSON.parse(txt); return j.ok ? { estado: 'ok', n: nX, bien: bien, noEnc: j.noEncontrados || [] } : { estado: 'error', n: items.length, msg: j.error }; }
       catch (e) { return { estado: 'error', n: items.length, msg: 'Respuesta no válida del script de Google: ' + String(txt || '').slice(0, 120) }; }
@@ -1095,7 +1096,7 @@ if (typeof module !== 'undefined') {
   // Borra del cuadrante (pestaña del día de la página) las secciones y X que escribió el script.
   async function limpiarCuadrante(confirmar) {
     var est = estacion(), f = fechaPagina();
-    if (!est || est.modo !== 'horas' || !f) { alert('Abre la página de VES3 (VAD7) del día que quieras limpiar.'); return; }
+    if (!est || est.modo !== 'horas' || !f) { alert('Abre la página de VES3 (VAD7) o VAD4 del día que quieras limpiar.'); return; }
     var pestana = f.dd + '/' + f.mm;
     if (confirmar && !confirm('¿Borrar del cuadrante (pestaña ' + pestana + ') las secciones y X del rosterizado?')) return;
     caja('<h3>Limpiando cuadrante ' + pestana + '…</h3>');
